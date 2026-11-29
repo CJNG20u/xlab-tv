@@ -772,9 +772,9 @@ class XlabWindow(Adw.ApplicationWindow):
             case Action.OK_LONG:
                 if self.current is not None:
                     self.open_channel_menu(self.current, self.current_number)
-            case Action.DPAD_RIGHT:
+            case Action.RECALL:
                 self.recall()
-            case Action.DPAD_UP | Action.CH_UP:
+            case Action.DPAD_UP | Action.DPAD_RIGHT | Action.CH_UP:
                 self.zap(1)
             case Action.DPAD_DOWN:
                 if self.banner.is_visible():

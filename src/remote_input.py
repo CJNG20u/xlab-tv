@@ -52,6 +52,7 @@ class Action(enum.Enum):
     AUDIO_TRACK = "AUDIO_TRACK"
     SUBTITLES = "SUBTITLES"
     DIGIT = "DIGIT"
+    RECALL = "RECALL"      # last-channel recall (was D-pad Right)
 
 
 def _keyvals(*names: str) -> list[int]:
@@ -83,6 +84,7 @@ for _action, _names in {
     Action.MUTE: ("XF86AudioMute", "m", "M"),
     Action.AUDIO_TRACK: ("a", "A", "XF86AudioNext"),
     Action.SUBTITLES: ("s", "S", "XF86Subtitle"),
+    Action.RECALL: ("r", "R", "XF86AudioPrev", "XF86History"),
 }.items():
     for _kv in _keyvals(*_names):
         KEYMAP[_kv] = _action
@@ -253,6 +255,7 @@ CEC_KEYMAP: dict[str, Action] = {
     "volume up": Action.VOLUME_UP, "volume down": Action.VOLUME_DOWN, "mute": Action.MUTE,
     "select sound presentation": Action.AUDIO_TRACK, "f2 (red)": Action.AUDIO_TRACK,
     "f3 (green)": Action.SUBTITLES,
+    "previous channel": Action.RECALL, "f4 (yellow)": Action.RECALL,
 }
 CEC_OK = {"select", "enter"}
 _CEC_KEY_RE = re.compile(r"key (pressed|released): (.+?) \(([0-9a-f]+)\)", re.I)
