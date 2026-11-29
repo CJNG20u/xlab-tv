@@ -569,7 +569,6 @@ class VodBrowser(Gtk.Revealer):
         entries = []
         if db.continue_watching(self.conn, st, limit=1):
             entries.append((CONTINUE, "Continue Watching"))
-        entries.append((MYLIST, f"★ My List  {len(self._my_list())}"))
         entries.append((ALL, f"All  {sum(counts.values())}"))
         playlists = db.list_playlists(self.conn)
         locked = db.locked_category_ids(self.conn) if _cd.RESTRICTED else set()
@@ -582,6 +581,8 @@ class VodBrowser(Gtk.Revealer):
                 n = counts.get(cat["id"], 0)
                 if n:
                     entries.append((cat["id"], f'{cat["name"]}  {n}'))
+        # Last, so Movies / Series open on Continue Watching or All, never an empty list.
+        entries.append((MYLIST, f"★ My List  {len(self._my_list())}"))
         for key, text in entries:
             b = Gtk.Button(label=text)
             b.connect("clicked", lambda _b, k=key: self._pointer_category(k))
