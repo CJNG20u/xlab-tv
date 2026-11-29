@@ -39,6 +39,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import db, parsers, theme  # noqa: E402
 from .overlays import CSS as OVERLAY_CSS  # noqa: E402
+from .overlays import channel_drawer as drawer_mod  # noqa: E402
 from .overlays.channel_drawer import (ALL, FAVORITES, GROUP_PREFIX, ChannelDrawer, ChannelMenu,  # noqa: E402
                                       MenuItem, channels_for)
 from .overlays.common import LogoCache, contains, fmt_time, label, now_next, stream_stats  # noqa: E402
@@ -159,6 +160,8 @@ class XlabWindow(Adw.ApplicationWindow):
         self._sleep_warn = 0
         self.sleep_until = 0
         self.sleep_minutes = 0
+        self.unlocked = False          # parental PIN entered this session
+        self._apply_profile_mode()
         self.apply_player_settings()
         self.apply_theme()
         GLib.timeout_add_seconds(30, self._auto_refresh)
@@ -197,6 +200,9 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def open_settings(self, section: str | None = None):
         """TiviMate-style settings panel on the right; the video keeps playing."""
+        if self._needs_pin("lock_settings"):
+            self.require_pin(lambda: self.open_settings(section), "Settings are locked")
+            return
         self.menu.close()
         self.drawer.close()
         self.banner.hide()
@@ -209,6 +215,213 @@ class XlabWindow(Adw.ApplicationWindow):
                     font_scale=self.setting("font_scale", 1.0),
                     transparency=self.setting("transparency", "normal"))
         self.banner.timeout = self.setting("banner_s", 5)
+
+    # -- parental controls ---------------------------------------------------- #
+
+    def _needs_pin(self, setting_key: str | None = None) -> bool:
+        if self.unlocked or not db.has_pin(self.conn):
+            return False
+        restricted = bool(db.get_profile(self.conn)["restricted"])
+        if setting_key == "lock_settings" and restricted:
+            return True
+        return bool(setting_key and self.setting(setting_key, 0))
+
+    def require_pin(self, on_ok, reason: str = "Enter PIN"):
+        """Run ``on_ok`` once the parental PIN is entered (immediately if no PIN / unlocked)."""
+        if self.unlocked or not db.has_pin(self.conn):
+            on_ok()
+            return
+
+        def check(pin):
+            if db.check_pin(self.conn, pin):
+                self.unlocked = True
+                self.toast("Unlocked until xlab-tv restarts", 2)
+                GLib.idle_add(lambda: on_ok() and False)
+            else:
+                self.toast("Wrong PIN", 2)
+        self.ask_pin(reason, check)
+
+    def ask_pin(self, heading: str, on_pin, body: str = "Enter the parental PIN (number keys or keyboard)"):
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        entry = Gtk.PasswordEntry(show_peek_icon=False)
+        entry.set_input_purpose(Gtk.InputPurpose.PIN)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", "OK")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+        dlg.set_close_response("cancel")
+        dlg.pin_entry = entry          # on_action feeds remote number keys into it
+        done = {"v": False}
+
+        def finish(ok):
+            if done["v"]:
+                return
+            done["v"] = True
+            if ok:
+                on_pin(entry.get_text())
+
+        dlg.connect("response", lambda _d, r: finish(r == "ok"))
+        entry.connect("activate", lambda *_: (finish(True), dlg.close()))
+        dlg.connect("closed", lambda *_: self._check_focus_soon())
+        dlg.present(self)
+        GLib.idle_add(lambda: entry.grab_focus() and False)
+
+    def set_new_pin(self, then=None):
+        """Ask for a new PIN twice (after the current one, if any)."""
+        def first(pin):
+            if not (pin.isdigit() and 4 <= len(pin) <= 8):
+                self.toast("Use 4 to 8 digits", 3)
+                return
+
+            def second(again):
+                if again != pin:
+                    self.toast("PINs didn't match", 3)
+                    return
+                db.set_pin(self.conn, pin)
+                self.unlocked = True
+                self.toast("PIN set", 2)
+                if then:
+                    then()
+            GLib.idle_add(lambda: self.ask_pin("Confirm new PIN", second, "Enter it again") and False)
+
+        def start():
+            self.ask_pin("New PIN", first, "4 to 8 digits")
+        if db.has_pin(self.conn):
+            self.unlocked = False
+            self.require_pin(start, "Enter current PIN")
+        else:
+            start()
+
+    def remove_pin(self):
+        def go():
+            db.set_pin(self.conn, None)
+            self.toast("PIN removed — locks are off", 3)
+        self.unlocked = False
+        self.require_pin(go, "Enter PIN to remove it")
+
+    def relock(self):
+        self.unlocked = False
+        self.toast("Locked again", 2)
+
+    def toggle_category_lock(self, cat):
+        def go():
+            db.set_category_locked(self.conn, cat["id"], not cat["locked"])
+            self.toast(("Locked: " if not cat["locked"] else "Unlocked: ") + cat["name"], 2)
+            self._after_edit()
+        if not db.has_pin(self.conn):
+            self.toast("Set a PIN first", 2)
+            self.set_new_pin(then=go)
+            return
+        self.require_pin(go, "Enter PIN to change locks")
+
+    # -- profiles ------------------------------------------------------------- #
+
+    def _apply_profile_mode(self):
+        drawer_mod.RESTRICTED = bool(db.get_profile(self.conn)["restricted"])
+
+    def open_profile_picker(self):
+        self.remote.after_ok_release(self._open_profile_picker)
+
+    def _open_profile_picker(self):
+        cur = db.current_profile_id(self.conn)
+        items = []
+        for p in db.list_profiles(self.conn):
+            text = ("✓ " if p["id"] == cur else "") + p["name"] + ("  (restricted)" if p["restricted"] else "")
+            items.append(MenuItem(text, lambda p=p: self.switch_profile(p["id"])))
+        items.append(MenuItem("Manage profiles…", lambda: self.open_settings("profiles")))
+        self.menu.open("Profiles", f'Watching as {db.get_profile(self.conn)["name"]}', items, [], None)
+
+    def switch_profile(self, profile_id: int):
+        cur = db.get_profile(self.conn)
+        if profile_id == cur["id"]:
+            return
+
+        def go():
+            if self.mode == "vod":
+                self.stop_media(reopen=False)
+            db.switch_profile(self.conn, profile_id)
+            new = db.get_profile(self.conn, profile_id)
+            self._apply_profile_mode()
+            if new["restricted"]:
+                self.unlocked = False
+            for layer in (self.guide, self.vod, self.drawer):
+                if layer.is_open():
+                    layer.close()
+            self.zap_key = ALL
+            self.reload()
+            self.toast(f'Profile: {new["name"]}', 3)
+            cid = db.get_setting(self.conn, "last_channel_id")
+            ch = db.get_channel(self.conn, int(cid)) if cid else None
+            if ch is not None and channels_for(self.conn, ALL) and \
+                    ch["id"] in {c["id"] for c in channels_for(self.conn, ALL)}:
+                self._auto_tune()
+            elif self.current is not None and not drawer_mod._visible(self.conn, [self.current]):
+                self.player.stop()
+                self.current = None
+                self.splash.set_label("Press OK to browse channels")
+                self.splash.set_visible(True)
+        if cur["restricted"] and db.has_pin(self.conn):
+            self.unlocked = False
+            self.require_pin(go, "Enter PIN to leave this profile")
+        else:
+            go()
+
+    # -- backup / restore ----------------------------------------------------- #
+
+    def backup_dir(self) -> str:
+        return os.path.expanduser(self.setting("backup_dir", "") or os.path.join(os.path.expanduser("~"), "xlab-tv-backups"))
+
+    def backup_now(self) -> str | None:
+        name = time.strftime("xlab-tv-backup-%Y-%m-%d-%H%M") + db.BACKUP_SUFFIX
+        try:
+            path = db.backup_to(self.conn, os.path.join(self.backup_dir(), name))
+        except (OSError, Exception) as e:  # disk full, share gone, permissions…
+            log.exception("backup failed")
+            self.toast(f"Backup failed: {e}", 5)
+            return None
+        self.toast(f"Backed up to {path}", 5)
+        return str(path)
+
+    def list_backups(self) -> list[str]:
+        folder = self.backup_dir()
+        try:
+            files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(db.BACKUP_SUFFIX)]
+        except OSError:
+            return []
+        return sorted(files, key=os.path.getmtime, reverse=True)
+
+    def restore_backup(self, path: str):
+        problem = db.validate_backup(path)
+        if problem:
+            self.toast(problem, 4)
+            return
+        dlg = Adw.AlertDialog(
+            heading="Restore this backup?",
+            body=f"{os.path.basename(path)}\n\nPlaylists, favorites, groups, profiles and settings are "
+                 "replaced and xlab-tv restarts. The guide downloads again afterwards. Your current data is "
+                 "kept as a .before-restore file.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("restore", "Restore & restart")
+        dlg.set_response_appearance("restore", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def on_resp(_d, r):
+            if r != "restore":
+                return
+            db_file = self.conn.execute("PRAGMA database_list").fetchone()[2]
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            try:
+                db.stage_restore(path, db_file)
+            except OSError as e:
+                self.toast(f"Restore failed: {e.strerror}", 4)
+                return
+            self.toast("Restoring… restarting xlab-tv", 3)
+            GLib.timeout_add(600, lambda: self._restart() and False)
+        dlg.connect("response", on_resp)
+        dlg.connect("closed", lambda *_: self._check_focus_soon())
+        dlg.present(self)
 
     # -- reminders & recordings ------------------------------------------------ #
 
@@ -525,6 +738,12 @@ class XlabWindow(Adw.ApplicationWindow):
     # -- playback ------------------------------------------------------------ #
 
     def tune(self, channel, number: int | None = None, key=None, rows: list | None = None):
+        if not self.unlocked and db.has_pin(self.conn) and db.is_channel_locked(self.conn, channel):
+            self.require_pin(lambda: self._tune(channel, number, key, rows), f'{channel["name"]} is locked')
+            return
+        self._tune(channel, number, key, rows)
+
+    def _tune(self, channel, number: int | None = None, key=None, rows: list | None = None):
         if not channel["stream_url"]:
             self.toast(f'{channel["name"]}: no stream URL')
             return
@@ -899,6 +1118,8 @@ class XlabWindow(Adw.ApplicationWindow):
             self.open_guide()
         elif name in ("movies", "series"):
             self.open_vod(name)
+        elif name == "profiles":
+            self.open_profile_picker()
         elif name == "mylist":
             self.open_vod("movies", MYLIST)
         elif name == "recordings":
@@ -913,6 +1134,9 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def open_vod(self, kind: str, key=None):
         """Movies / Series browser. Live playback stops while browsing (resumes on BACK)."""
+        if self._needs_pin("lock_vod"):
+            self.require_pin(lambda: self.open_vod(kind, key), "Movies & Series are locked")
+            return
         if self.mode == "vod":
             self.stop_media(reopen=False)
         self.guide.close()
@@ -1160,6 +1384,8 @@ class XlabWindow(Adw.ApplicationWindow):
                  MenuItem("Move Down", lambda: db.move_category(self.conn, cat["id"], 1) and self._after_edit(),
                           keep_open=True),
                  MenuItem("Reset Group Order", reset_order),
+                 MenuItem("Unlock Group" if cat["locked"] else "Lock Group (PIN)",
+                          lambda: self.toggle_category_lock(cat)),
                  MenuItem("Hide Group", hide)]
         self.menu.open(title, "Group options", items, [], None)
 
@@ -1319,6 +1545,10 @@ class XlabWindow(Adw.ApplicationWindow):
         if dialog is not None:
             if action is Action.BACK:
                 dialog.close()
+                return True
+            entry = getattr(dialog, "pin_entry", None)
+            if entry is not None and action is Action.DIGIT and digit is not None:
+                entry.set_text(entry.get_text() + str(digit))
                 return True
             if action in (Action.OK_SHORT, Action.OK_LONG):
                 return self._activate_focus()

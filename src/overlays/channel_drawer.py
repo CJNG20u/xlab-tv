@@ -41,6 +41,7 @@ GROUP_PREFIX = "g:"        # custom group keys: "g:<custom_groups.id>"
 
 NAV_ITEMS = (
     ("search", "Search", "system-search-symbolic"),
+    ("profiles", "Profiles", "avatar-default-symbolic"),
     ("guide", "TV Guide", "x-office-calendar-symbolic"),
     ("movies", "Movies", "video-x-generic-symbolic"),
     ("series", "Series", "view-grid-symbolic"),
@@ -108,8 +109,25 @@ progressbar.ch-progress progress { min-height: 4px; background-color: #1E90FF; }
 """
 
 
+# Set by the window while a restricted (kids) profile is active: locked groups and
+# playlists then disappear from every list instead of asking for the PIN.
+RESTRICTED = False
+
+
+def _visible(conn, rows) -> list:
+    if not RESTRICTED:
+        return rows
+    locked = db.locked_category_ids(conn)
+    locked_pl = {r[0] for r in conn.execute("SELECT id FROM playlists WHERE locked=1")}
+    return [r for r in rows if r["category_id"] not in locked and r["playlist_id"] not in locked_pl]
+
+
 def channels_for(conn, key) -> list:
     """Live channels shown for a category key (``FAVORITES``, ``ALL`` or a category id)."""
+    return _visible(conn, _channels_for(conn, key))
+
+
+def _channels_for(conn, key) -> list:
     if key == FAVORITES:
         return [c for c in db.list_favorites(conn) if c["stream_type"] == "live"]
     if key == ALL or key is None:
@@ -171,7 +189,7 @@ def universal_search(conn, text: str, limit: int = 120) -> list[ChannelItem]:
     """Channels, then shows in the guide (airing now or later), then movies and series."""
     now = int(time.time())
     items: list[ChannelItem] = []
-    for i, ch in enumerate(db.search_channels(conn, text, limit=limit, stream_type="live"), 1):
+    for i, ch in enumerate(_visible(conn, db.search_channels(conn, text, limit=limit, stream_type="live")), 1):
         items.append(ChannelItem(ch, i))
 
     # Guide matches: show each programme on the first visible channel carrying its EPG id.
@@ -184,6 +202,8 @@ def universal_search(conn, text: str, limit: int = 120) -> list[ChannelItem]:
                 "SELECT * FROM channels WHERE epg_channel_id=? AND stream_type='live' AND hidden=0 "
                 "ORDER BY position LIMIT 1", (epg_id,)).fetchone()
         ch = by_epg[epg_id]
+        if ch is not None and not _visible(conn, [ch]):
+            ch = None
         if ch is None or (ch["id"], p["start_ts"]) in seen:
             continue
         seen.add((ch["id"], p["start_ts"]))
@@ -191,7 +211,7 @@ def universal_search(conn, text: str, limit: int = 120) -> list[ChannelItem]:
                                  f'{_when(p["start_ts"], p["end_ts"], now)}  {p["title"]}  ·  {ch["name"]}'))
 
     for kind, label_ in (("vod", "Movie"), ("series", "Series")):
-        for row in db.search_channels(conn, text, limit=limit // 2, stream_type=kind):
+        for row in _visible(conn, db.search_channels(conn, text, limit=limit // 2, stream_type=kind)):
             items.append(ChannelItem(row, 0, kind, label_))
     return items
 
@@ -206,9 +226,15 @@ def live_category_items(conn) -> list[CategoryItem]:
              CategoryItem(ALL, "All Channels", None, sum(counts.values()))]
     for g in db.list_groups(conn):
         items.append(CategoryItem(f"{GROUP_PREFIX}{g['id']}", g["name"], "My group", g["count"]))
+    locked = db.locked_category_ids(conn)
     for pl in playlists:
+        if RESTRICTED and pl["locked"]:
+            continue
         for cat in db.list_categories(conn, pl["id"], "live"):
-            items.append(CategoryItem(cat["id"], cat["name"], pl["name"] if multi else None,
+            if cat["id"] in locked and RESTRICTED:
+                continue
+            title = ("🔒 " if cat["id"] in locked else "") + cat["name"]
+            items.append(CategoryItem(cat["id"], title, pl["name"] if multi else None,
                                       counts.get(cat["id"], 0)))
     return items
 

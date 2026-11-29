@@ -24,6 +24,7 @@ NAV_ITEMS = (
     ("series", "Series", "view-grid-symbolic"),
     ("mylist", "My List", "starred-symbolic"),
     ("recordings", "Recordings", "media-record-symbolic"),
+    ("profiles", "Profiles", "avatar-default-symbolic"),
     ("settings", "Settings", "emblem-system-symbolic"),
 )
 

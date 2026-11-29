@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 -- Small key/value store for UI state (last channel, volume, ...). Added in v2;
@@ -120,6 +120,26 @@ CREATE TABLE IF NOT EXISTS recordings (
 );
 CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings (status, start_ts);
 
+-- Viewing profiles (v7). Each keeps its own favorites / My List and a few settings
+-- (history, last channel); the active profile's are live in channels.is_favorite
+-- and settings, the others are parked here.
+CREATE TABLE IF NOT EXISTS profiles (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    restricted  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS profile_favorites (
+    profile_id  INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    channel_id  INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    PRIMARY KEY (profile_id, channel_id)
+);
+CREATE TABLE IF NOT EXISTS profile_settings (
+    profile_id  INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    key         TEXT NOT NULL,
+    value       TEXT,
+    PRIMARY KEY (profile_id, key)
+);
+
 -- User-made channel groups (v4), shown after Favorites / All Channels.
 CREATE TABLE IF NOT EXISTS custom_groups (
     id        INTEGER PRIMARY KEY,
@@ -183,6 +203,7 @@ def connect(path: str | os.PathLike | None = None) -> sqlite3.Connection:
     """Open (and create/migrate) the database. ``path=None`` uses the default location."""
     db_path = Path(path) if path is not None else default_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    _apply_staged_restore(db_path)
     # isolation_level=None: we manage transactions explicitly with BEGIN/COMMIT.
     conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -205,7 +226,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
                         ("channels", ("custom_name TEXT", "orig_name TEXT")),
                         # v5: guide sources — the playlist's own guide, kept apart from the
                         # user's extra URLs, and a time offset applied when importing.
-                        ("playlists", ("provider_epg_url TEXT", "epg_offset_min INTEGER NOT NULL DEFAULT 0"))):
+                        ("playlists", ("provider_epg_url TEXT", "epg_offset_min INTEGER NOT NULL DEFAULT 0",
+                                       # v7: parental lock
+                                       "locked INTEGER NOT NULL DEFAULT 0")),
+                        ("categories", ("locked INTEGER NOT NULL DEFAULT 0",))):
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for col in cols:
             if col.split()[0] not in have:
@@ -725,6 +749,199 @@ def recording_for(conn, channel_id: int, start_ts: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM recordings WHERE channel_id=? AND status IN ('scheduled','recording') "
                         "AND start_ts<=? AND end_ts>? ORDER BY start_ts LIMIT 1",
                         (channel_id, int(start_ts), int(start_ts))).fetchone()
+
+
+# -- parental controls ------------------------------------------------------- #
+
+def _hash_pin(pin: str, salt: str) -> str:
+    import hashlib
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 100_000).hex()
+
+
+def has_pin(conn) -> bool:
+    return bool(get_setting(conn, "pin_hash"))
+
+
+def set_pin(conn, pin: str | None) -> None:
+    """Set (or with ``None`` remove) the parental PIN. Only a salted hash is stored."""
+    if not pin:
+        conn.execute("DELETE FROM settings WHERE key='pin_hash'")
+        return
+    import secrets
+    salt = secrets.token_hex(8)
+    set_setting(conn, "pin_hash", f"{salt}${_hash_pin(pin, salt)}")
+
+
+def check_pin(conn, pin: str) -> bool:
+    import hmac
+    stored = get_setting(conn, "pin_hash") or ""
+    if "$" not in stored:
+        return False
+    salt, digest = stored.split("$", 1)
+    return hmac.compare_digest(_hash_pin(pin, salt), digest)
+
+
+def set_category_locked(conn, category_id: int, locked: bool = True) -> None:
+    conn.execute("UPDATE categories SET locked=? WHERE id=?", (int(locked), category_id))
+
+
+def set_playlist_locked(conn, playlist_id: int, locked: bool = True) -> None:
+    conn.execute("UPDATE playlists SET locked=? WHERE id=?", (int(locked), playlist_id))
+
+
+def list_locked_categories(conn) -> list[sqlite3.Row]:
+    return conn.execute("""SELECT g.*, p.name AS playlist_name FROM categories g
+                           JOIN playlists p ON p.id = g.playlist_id WHERE g.locked=1
+                           ORDER BY g.type, g.name""").fetchall()
+
+
+def locked_category_ids(conn) -> set[int]:
+    """Categories that need the PIN: locked themselves or in a locked playlist."""
+    return {r[0] for r in conn.execute(
+        "SELECT g.id FROM categories g JOIN playlists p ON p.id = g.playlist_id "
+        "WHERE g.locked=1 OR p.locked=1")}
+
+
+def is_channel_locked(conn, channel) -> bool:
+    row = conn.execute(
+        """SELECT COALESCE(g.locked, 0) OR p.locked FROM channels c
+           JOIN playlists p ON p.id = c.playlist_id LEFT JOIN categories g ON g.id = c.category_id
+           WHERE c.id=?""", (channel["id"],)).fetchone()
+    return bool(row and row[0])
+
+
+# -- profiles ------------------------------------------------------------------ #
+
+PROFILE_KEYS = ("history", "last_channel_id", "last_category")
+
+
+def current_profile_id(conn) -> int:
+    """The active profile (a "Main" profile is created on first use)."""
+    pid = get_setting(conn, "profile_id")
+    if pid and conn.execute("SELECT 1 FROM profiles WHERE id=?", (int(pid),)).fetchone():
+        return int(pid)
+    row = conn.execute("SELECT id FROM profiles ORDER BY id LIMIT 1").fetchone()
+    pid = row[0] if row else conn.execute("INSERT INTO profiles (name) VALUES ('Main')").lastrowid
+    set_setting(conn, "profile_id", pid)
+    return pid
+
+
+def get_profile(conn, profile_id: int | None = None) -> sqlite3.Row:
+    return conn.execute("SELECT * FROM profiles WHERE id=?",
+                        (profile_id or current_profile_id(conn),)).fetchone()
+
+
+def list_profiles(conn) -> list[sqlite3.Row]:
+    current_profile_id(conn)
+    return conn.execute("SELECT * FROM profiles ORDER BY id").fetchall()
+
+
+def create_profile(conn, name: str, restricted: bool = False) -> int:
+    current_profile_id(conn)
+    return conn.execute("INSERT INTO profiles (name, restricted) VALUES (?, ?)",
+                        (name.strip() or "Profile", int(restricted))).lastrowid
+
+
+def update_profile(conn, profile_id: int, name: str | None = None, restricted: bool | None = None) -> None:
+    if name is not None and name.strip():
+        conn.execute("UPDATE profiles SET name=? WHERE id=?", (name.strip(), profile_id))
+    if restricted is not None:
+        conn.execute("UPDATE profiles SET restricted=? WHERE id=?", (int(restricted), profile_id))
+
+
+def delete_profile(conn, profile_id: int) -> bool:
+    """Delete a profile that isn't active (and isn't the last one)."""
+    if profile_id == current_profile_id(conn) or len(list_profiles(conn)) < 2:
+        return False
+    conn.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
+    return True
+
+
+def switch_profile(conn, profile_id: int) -> None:
+    """Park the active profile's favorites and settings, bring in ``profile_id``'s."""
+    cur = current_profile_id(conn)
+    if profile_id == cur or not conn.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone():
+        return
+    with transaction(conn):
+        conn.execute("DELETE FROM profile_favorites WHERE profile_id=?", (cur,))
+        conn.execute("INSERT INTO profile_favorites (profile_id, channel_id) "
+                     "SELECT ?, id FROM channels WHERE is_favorite=1", (cur,))
+        conn.execute("UPDATE channels SET is_favorite=0 WHERE is_favorite=1")
+        conn.execute("UPDATE channels SET is_favorite=1 WHERE id IN "
+                     "(SELECT channel_id FROM profile_favorites WHERE profile_id=?)", (profile_id,))
+        for key in PROFILE_KEYS:
+            conn.execute("INSERT OR REPLACE INTO profile_settings (profile_id, key, value) "
+                         "SELECT ?, key, value FROM settings WHERE key=?", (cur, key))
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+            conn.execute("INSERT INTO settings (key, value) SELECT key, value FROM profile_settings "
+                         "WHERE profile_id=? AND key=?", (profile_id, key))
+        set_setting(conn, "profile_id", profile_id)
+
+
+# -- backup / restore ------------------------------------------------------------ #
+
+BACKUP_SUFFIX = ".xlabtv"
+
+
+def backup_to(conn, path: str | os.PathLike) -> Path:
+    """Write a complete copy of the database (minus the re-downloadable guide) to ``path``."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".part")
+    if tmp.exists():
+        tmp.unlink()
+    out = sqlite3.connect(tmp)
+    try:
+        conn.backup(out)
+        out.execute("DELETE FROM epg_programs")
+        out.execute("INSERT INTO epg_fts (epg_fts) VALUES ('rebuild')")
+        out.commit()
+        out.execute("VACUUM")
+    finally:
+        out.close()
+    tmp.replace(path)
+    return path
+
+
+def validate_backup(path: str | os.PathLike) -> str | None:
+    """``None`` if ``path`` is a usable xlab-tv backup, otherwise why not."""
+    try:
+        con = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            (version,) = con.execute("PRAGMA user_version").fetchone()
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as e:
+        return f"Not an xlab-tv backup ({e})"
+    if not {"playlists", "channels", "settings"} <= tables:
+        return "Not an xlab-tv backup"
+    if version > SCHEMA_VERSION:
+        return "Made by a newer xlab-tv — update first"
+    return None
+
+
+def stage_restore(path: str | os.PathLike, db_path: str | os.PathLike | None = None) -> None:
+    """Copy a backup next to the database; it replaces it the next time xlab-tv starts."""
+    import shutil
+    target = Path(db_path) if db_path is not None else default_db_path()
+    shutil.copyfile(path, str(target) + ".restore")
+
+
+def _apply_staged_restore(db_path: Path) -> None:
+    staged = Path(str(db_path) + ".restore")
+    if not staged.exists():
+        return
+    if validate_backup(staged) is not None:
+        staged.unlink()
+        return
+    for suffix in ("-wal", "-shm"):
+        side = Path(str(db_path) + suffix)
+        if side.exists():
+            side.unlink()
+    if db_path.exists():
+        db_path.replace(str(db_path) + ".before-restore")
+    staged.replace(db_path)
 
 
 def max_catchup_days(conn) -> int:

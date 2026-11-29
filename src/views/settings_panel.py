@@ -45,7 +45,11 @@ SECTIONS = (
     ("playback", "Playback", "Decoder, buffer, audio delay, timeshift", "media-playback-start-symbolic"),
     ("remote", "Remote control", "Button layout", "input-gaming-symbolic"),
     ("recording", "Recording & reminders", "Recordings, folder, reminders", "media-record-symbolic"),
+    ("profiles", "Profiles", "Separate favorites and history, kids profile", "avatar-default-symbolic"),
+    ("parental", "Parental controls", "PIN, locked groups, playlists, Settings, VOD", "changes-prevent-symbolic"),
+    ("backup", "Backup & restore", "Save or restore everything", "document-save-symbolic"),
 )
+ONOFF = ((0, "Off"), (1, "On"))
 
 CSS = """
 .settings-panel { background-color: rgba(11, 14, 20, 0.95); border-left: 1px solid alpha(#E8ECF4, 0.08); }
@@ -276,6 +280,142 @@ class SettingsPanel(Gtk.Revealer):
         g2 = self._group(prefs, "Reminders", "Hold OK on an upcoming show in the TV Guide → Remind me")
         self._combo(g2, "When a reminder is due", None, REMINDER_CHOICES, self._setting("reminder_action", "ask"),
                     lambda v: self._save("reminder_action", v))
+
+    def _build_profiles(self, prefs):
+        conn, win = self.win.conn, self.win
+        cur = db.current_profile_id(conn)
+        g = self._group(prefs, "Profiles", "Each profile has its own favorites, My List, recently watched and "
+                        "last channel. Restricted profiles hide locked groups and need the PIN for Settings.")
+        for p in db.list_profiles(conn):
+            sub = ("Active  ·  " if p["id"] == cur else "") + ("Restricted" if p["restricted"] else "Full access")
+            self._button(g, p["name"], sub, lambda p=p: self._profile_menu(p))
+        g2 = self._group(prefs)
+        self._button(g2, "Add profile", None, lambda: win.ask_text(
+            "New profile", f"Profile {len(db.list_profiles(conn)) + 1}",
+            lambda t: (db.create_profile(conn, t), self._reopen("profiles")), ok_label="Create"))
+        self._button(g2, "Add kids profile", "Restricted: locked groups are hidden", lambda: self._add_kids())
+
+    def _add_kids(self):
+        conn = self.win.conn
+
+        def make():
+            db.create_profile(conn, "Kids", restricted=True)
+            self._reopen("profiles")
+            self._toast("Kids profile added — lock groups with hold OK on a group → Lock Group")
+        if not db.has_pin(conn):
+            self._toast("A kids profile needs a parental PIN — set one now")
+            self.win.set_new_pin(then=make)
+        else:
+            make()
+
+    def _profile_menu(self, p):
+        conn, win = self.win.conn, self.win
+        active = p["id"] == db.current_profile_id(conn)
+
+        def rename():
+            win.ask_text("Rename profile", p["name"],
+                         lambda t: (db.update_profile(conn, p["id"], name=t), self._reopen("profiles")))
+
+        def restrict():
+            def go():
+                db.update_profile(conn, p["id"], restricted=not p["restricted"])
+                win._apply_profile_mode()
+                win.reload()
+                self._reopen("profiles")
+            if not db.has_pin(conn):
+                self._toast("Set a parental PIN first")
+                win.set_new_pin(then=go)
+            else:
+                win.unlocked = False
+                win.require_pin(go, "Enter PIN to change restrictions")
+
+        def delete():
+            if db.delete_profile(conn, p["id"]):
+                self._toast(f'Deleted profile {p["name"]}')
+            else:
+                self._toast("Switch to another profile first")
+            self._reopen("profiles")
+
+        g = Adw.AlertDialog(heading=p["name"], body="Active profile" if active else "")
+        if not active:
+            g.add_response("switch", "Switch to")
+        g.add_response("rename", "Rename")
+        g.add_response("restrict", "Allow everything" if p["restricted"] else "Make restricted")
+        if not active:
+            g.add_response("delete", "Delete")
+            g.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        g.add_response("cancel", "Close")
+        g.set_close_response("cancel")
+        actions = {"switch": lambda: (self.close(), win.switch_profile(p["id"])), "rename": rename,
+                   "restrict": restrict, "delete": delete}
+        g.connect("response", lambda _d, r: actions.get(r, lambda: None)())
+        g.present(win)
+
+    def _build_parental(self, prefs):
+        conn, win = self.win.conn, self.win
+        has = db.has_pin(conn)
+        g = self._group(prefs, "PIN", "Once entered, the PIN unlocks everything until xlab-tv restarts "
+                        "or you choose Lock again." if has else "Set a PIN to use any lock.")
+        self._button(g, "Change PIN" if has else "Set PIN", None,
+                     lambda: win.set_new_pin(then=lambda: self._reopen("parental")))
+        if has:
+            self._button(g, "Lock again now", None, win.relock)
+            self._button(g, "Remove PIN", "Turns every lock off", lambda: (win.remove_pin(),))
+            g2 = self._group(prefs, "Lock")
+            self._combo(g2, "Settings", None, ONOFF, self._setting("lock_settings", 0),
+                        lambda v: self._guarded(lambda: self._save("lock_settings", v)))
+            self._combo(g2, "Movies & Series", None, ONOFF, self._setting("lock_vod", 0),
+                        lambda v: self._guarded(lambda: self._save("lock_vod", v)))
+            g3 = self._group(prefs, "Playlists")
+            for pl in db.list_playlists(conn):
+                self._combo(g3, pl["name"], None, ((0, "Unlocked"), (1, "Locked")), pl["locked"],
+                            lambda v, pl=pl: self._guarded(
+                                lambda: (db.set_playlist_locked(conn, pl["id"], bool(v)), win._after_edit())))
+            g4 = self._group(prefs, "Locked groups", "Lock a group: hold OK on it in the channel list → Lock Group")
+            cats = db.list_locked_categories(conn)
+            for c in cats:
+                self._button(g4, c["name"], f'{c["playlist_name"]}  ·  OK to unlock',
+                             lambda c=c: self._guarded(lambda: (db.set_category_locked(conn, c["id"], False),
+                                                                win._after_edit(), self._reopen("parental"))))
+            if not cats:
+                g4.add(Adw.ActionRow(title="No locked groups"))
+
+    def _guarded(self, fn):
+        self.win.require_pin(fn, "Enter PIN to change locks")
+
+    def _build_backup(self, prefs):
+        win = self.win
+        g = self._group(prefs, None, "A backup holds playlists (with logins), favorites, groups, profiles, "
+                        "recordings list and settings — keep it private. The guide is downloaded again.")
+        self._entry(g, "Backup folder (local, USB or mounted share)", win.backup_dir(), self._set_backup_dir)
+        self._button(g, "Back up now", None, lambda: (win.backup_now(), self._reopen("backup")))
+        g2 = self._group(prefs, "Restore")
+        backups = win.list_backups()
+        for path in backups[:20]:
+            size = os.path.getsize(path) / 1e6
+            when = time.strftime("%a %d %b %Y %H:%M", time.localtime(os.path.getmtime(path)))
+            self._button(g2, os.path.basename(path), f"{when}  ·  {size:.1f} MB",
+                         lambda p=path: win.restore_backup(p))
+        if not backups:
+            g2.add(Adw.ActionRow(title="No backups in this folder"))
+
+    def _set_backup_dir(self, folder):
+        path = os.path.expanduser(folder)
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            self._toast("Can't use that folder")
+            return
+        self._save("backup_dir", folder)
+        self._reopen("backup")
+
+    def _reopen(self, key: str):
+        """Rebuild the visible section (after a change that alters its rows)."""
+        if not self._open:
+            return
+        if len(self.nav.get_navigation_stack()) > 1:
+            self.nav.pop()
+        self._push(key)
 
     # -- actions --------------------------------------------------------------- #
 

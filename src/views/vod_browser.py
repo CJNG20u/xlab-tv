@@ -29,6 +29,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, GObject, Gtk  # noqa: E402
 
 from .. import db, parsers  # noqa: E402
+from ..overlays import channel_drawer as _cd  # noqa: E402  (restricted-profile filter)
 from ..overlays.common import (LogoCache, contains, focus_list_item, label,  # noqa: E402
                                set_layer_focusable)
 from ..remote_input import Action  # noqa: E402
@@ -512,8 +513,13 @@ class VodBrowser(Gtk.Revealer):
         entries.append((MYLIST, f"★ My List  {len(self._my_list())}"))
         entries.append((ALL, f"All  {sum(counts.values())}"))
         playlists = db.list_playlists(self.conn)
+        locked = db.locked_category_ids(self.conn) if _cd.RESTRICTED else set()
         for pl in playlists:
+            if _cd.RESTRICTED and pl["locked"]:
+                continue
             for cat in db.list_categories(self.conn, pl["id"], st):
+                if cat["id"] in locked:
+                    continue
                 n = counts.get(cat["id"], 0)
                 if n:
                     entries.append((cat["id"], f'{cat["name"]}  {n}'))
@@ -548,7 +554,7 @@ class VodBrowser(Gtk.Revealer):
             rows = self._my_list()
             name = "My List"
         else:
-            rows = db.list_media(self.conn, st, None if key == ALL else key)
+            rows = _cd._visible(self.conn, db.list_media(self.conn, st, None if key == ALL else key))
             name = "All " + KINDS[self.kind][1] if key == ALL else next(
                 (b.get_label().rsplit("  ", 1)[0] for k, b in self._ribbon if k == key), "")
         self.store.splice(0, self.store.get_n_items(), [self._media_item(r) for r in rows])

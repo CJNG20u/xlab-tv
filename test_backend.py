@@ -142,7 +142,7 @@ class BackendTest(unittest.TestCase):
         cols = lambda t: [r[1] for r in self.conn.execute(f"PRAGMA table_info({t})")]
         self.assertEqual(cols("playlists"), ["id", "name", "type", "url", "username", "password",
                                              "epg_url", "last_updated", "provider_epg_url",
-                                             "epg_offset_min"])
+                                             "epg_offset_min", "locked"])
         for c in ("id", "playlist_id", "external_id", "name", "type", "position", "hidden"):
             self.assertIn(c, cols("categories"))
         for c in ("id", "playlist_id", "category_id", "external_id", "name", "stream_url", "logo_url",
@@ -744,3 +744,83 @@ class ThemeTest(unittest.TestCase):
             self.assertIn("MyBox/1.0", recorder.ffmpeg_cmd("http://h/1.ts", "/tmp/x.ts"))
         finally:
             parsers.USER_AGENT = old
+
+
+class ParentalProfilesBackupTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.path = Path(self.d.name) / "t.db"
+        self.conn = db.connect(self.path)
+        self.pid = db.add_playlist(self.conn, "P", "m3u", "u")
+        with db.transaction(self.conn):
+            m = db.sync_categories(self.conn, self.pid, "live", [("n", "News"), ("a", "Adult")])
+            db.sync_channels(self.conn, self.pid, "live", [
+                {"external_id": "1", "category_id": m["n"], "name": "CNN", "stream_url": "s1"},
+                {"external_id": "2", "category_id": m["a"], "name": "Late", "stream_url": "s2"}])
+        self.ch = {r["name"]: r for r in self.conn.execute("SELECT * FROM channels")}
+
+    def tearDown(self):
+        self.conn.close()
+        self.d.cleanup()
+
+    def test_pin_is_hashed_and_checked(self):
+        self.assertFalse(db.has_pin(self.conn))
+        db.set_pin(self.conn, "1234")
+        self.assertTrue(db.has_pin(self.conn))
+        self.assertNotIn("1234", db.get_setting(self.conn, "pin_hash"))
+        self.assertTrue(db.check_pin(self.conn, "1234"))
+        self.assertFalse(db.check_pin(self.conn, "4321"))
+        db.set_pin(self.conn, None)
+        self.assertFalse(db.has_pin(self.conn))
+
+    def test_locks(self):
+        adult = self.ch["Late"]["category_id"]
+        db.set_category_locked(self.conn, adult)
+        self.assertTrue(db.is_channel_locked(self.conn, self.ch["Late"]))
+        self.assertFalse(db.is_channel_locked(self.conn, self.ch["CNN"]))
+        self.assertEqual(db.locked_category_ids(self.conn), {adult})
+        db.set_playlist_locked(self.conn, self.pid)
+        self.assertTrue(db.is_channel_locked(self.conn, self.ch["CNN"]))
+        self.assertEqual(len(db.locked_category_ids(self.conn)), 2)
+
+    def test_profiles_keep_their_own_favorites_and_history(self):
+        main = db.current_profile_id(self.conn)
+        db.set_favorite(self.conn, self.ch["CNN"]["id"])
+        db.set_setting(self.conn, "history", "[1]")
+        kids = db.create_profile(self.conn, "Kids", restricted=True)
+        db.switch_profile(self.conn, kids)
+        self.assertEqual(db.current_profile_id(self.conn), kids)
+        self.assertEqual(db.list_favorites(self.conn), [])
+        self.assertIsNone(db.get_setting(self.conn, "history"))
+        self.assertTrue(db.get_profile(self.conn)["restricted"])
+        db.set_favorite(self.conn, self.ch["Late"]["id"])
+        db.switch_profile(self.conn, main)
+        self.assertEqual([f["name"] for f in db.list_favorites(self.conn)], ["CNN"])
+        self.assertEqual(db.get_setting(self.conn, "history"), "[1]")
+        db.switch_profile(self.conn, kids)
+        self.assertEqual([f["name"] for f in db.list_favorites(self.conn)], ["Late"])
+        self.assertFalse(db.delete_profile(self.conn, kids))       # active
+        self.assertTrue(db.delete_profile(self.conn, main))
+
+    def test_backup_and_restore(self):
+        db.set_setting(self.conn, "accent", "#2EB872")
+        with db.transaction(self.conn):
+            db.insert_programs(self.conn, [("x", "Show", None, 1, 2)])
+        backup = db.backup_to(self.conn, Path(self.d.name) / "b" / ("x" + db.BACKUP_SUFFIX))
+        self.assertIsNone(db.validate_backup(backup))
+        bconn = sqlite3.connect(backup)
+        self.assertEqual(bconn.execute("SELECT COUNT(*) FROM epg_programs").fetchone()[0], 0)
+        bconn.close()
+        junk = Path(self.d.name) / "junk.xlabtv"
+        junk.write_bytes(b"not sqlite at all" * 100)
+        self.assertIsNotNone(db.validate_backup(junk))
+
+        db.set_setting(self.conn, "accent", "#E5484D")
+        db.delete_playlist(self.conn, self.pid)
+        db.stage_restore(backup, self.path)
+        self.conn.close()
+        self.conn = db.connect(self.path)
+        self.assertEqual(db.get_setting(self.conn, "accent"), "#2EB872")
+        self.assertEqual([p["name"] for p in db.list_playlists(self.conn)], ["P"])
+        self.assertTrue(Path(str(self.path) + ".before-restore").exists())
+        self.assertFalse(Path(str(self.path) + ".restore").exists())
