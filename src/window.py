@@ -205,7 +205,7 @@ class XlabWindow(Adw.ApplicationWindow):
     def open_hidden_items(self):
         dlg = HiddenItemsDialog(self)
         dlg.connect("closed", lambda *_: (self._after_edit(), self.vod.reload(), self._check_focus_soon()))
-        dlg.present(self)
+        self.show_dialog(dlg)
         self._check_focus_soon()
 
     def open_settings(self, section: str | None = None):
@@ -467,7 +467,7 @@ class XlabWindow(Adw.ApplicationWindow):
         dlg.connect("response", lambda _d, r: finish(r == "ok"))
         entry.connect("activate", lambda *_: (finish(True), dlg.close()))
         dlg.connect("closed", lambda *_: self._check_focus_soon())
-        dlg.present(self)
+        self.show_dialog(dlg)
         GLib.idle_add(lambda: entry.grab_focus() and False)
 
     def set_new_pin(self, then=None):
@@ -624,7 +624,7 @@ class XlabWindow(Adw.ApplicationWindow):
             GLib.timeout_add(600, lambda: self._restart() and False)
         dlg.connect("response", on_resp)
         dlg.connect("closed", lambda *_: self._check_focus_soon())
-        dlg.present(self)
+        self.show_dialog(dlg)
 
     # -- reminders & recordings ------------------------------------------------ #
 
@@ -669,7 +669,7 @@ class XlabWindow(Adw.ApplicationWindow):
         dlg.set_close_response("dismiss")
         dlg.connect("response", lambda _d, resp: resp == "watch" and self.watch_channel(ch))
         dlg.connect("closed", lambda *_: self._check_focus_soon())
-        dlg.present(self)
+        self.show_dialog(dlg)
 
     def watch_channel(self, ch):
         """Jump to a channel from anywhere (reminders): leave movies / guide / menus."""
@@ -721,7 +721,7 @@ class XlabWindow(Adw.ApplicationWindow):
     def open_recordings(self):
         dlg = RecordingsDialog(self)
         dlg.connect("closed", lambda *_: self._check_focus_soon())
-        dlg.present(self)
+        self.show_dialog(dlg)
         self._check_focus_soon()
 
     def _auto_refresh_tick(self):
@@ -819,7 +819,7 @@ class XlabWindow(Adw.ApplicationWindow):
         dlg.set_default_response("install")
         dlg.set_close_response("later")
         dlg.connect("response", lambda _d, r: r == "install" and self._run_codec_setup())
-        dlg.present(self)
+        self.show_dialog(dlg)
 
     def _run_codec_setup(self):
         self.toast("Installing codecs… this can take a few minutes", 5)
@@ -848,7 +848,7 @@ class XlabWindow(Adw.ApplicationWindow):
             dlg.set_default_response("restart")
             dlg.set_close_response("later")
             dlg.connect("response", lambda _d, r: r == "restart" and self._restart())
-            dlg.present(self)
+            self.show_dialog(dlg)
 
         proc.communicate_utf8_async(None, None, finished)
 
@@ -895,7 +895,7 @@ class XlabWindow(Adw.ApplicationWindow):
             on_menu=self.open_channel_menu,
             on_nav=self._on_nav,
             get_playing=lambda: (self.current, self.zap_key),
-            is_blocked=lambda: self.menu.is_open() or self.get_visible_dialog() is not None,
+            is_blocked=lambda: self.menu.is_open() or self.top_dialog() is not None,
             on_closed=self._check_focus_soon,
             on_media=self.open_media_item,
             on_cat_menu=self.open_category_menu,
@@ -1566,7 +1566,7 @@ class XlabWindow(Adw.ApplicationWindow):
         dlg.connect("response", lambda _d, r: finish(r == "ok"))
         entry.connect("activate", lambda *_: (finish(True), dlg.close()))
         dlg.connect("closed", lambda *_: self._check_focus_soon())
-        dlg.present(self)
+        self.show_dialog(dlg)
         GLib.idle_add(lambda: entry.grab_focus() and False)
 
     def _after_edit(self):
@@ -1654,7 +1654,7 @@ class XlabWindow(Adw.ApplicationWindow):
                         self._after_edit()
                 dlg.connect("response", on_resp)
                 dlg.connect("closed", lambda *_: self._check_focus_soon())
-                dlg.present(self)
+                self.show_dialog(dlg)
 
             items = [MenuItem("Rename Group", rename),
                      MenuItem("Move Up", lambda: db.move_group(self.conn, gid, -1) and self._after_edit(),
@@ -1707,7 +1707,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _focus_owner(self):
         """The layer that must hold focus right now (``None`` = plain playback)."""
-        dialog = self.get_visible_dialog()
+        dialog = self.top_dialog()
         if dialog is not None:
             return dialog
         if self.settings_panel.is_open():
@@ -1848,13 +1848,13 @@ class XlabWindow(Adw.ApplicationWindow):
     def open_playlist_manager(self):
         dlg = PlaylistManager(self)
         dlg.connect("closed", lambda *_: (self.reload(), self._check_focus_soon()))
-        dlg.present(self)
+        self.show_dialog(dlg)
         self._check_focus_soon()
 
     # -- remote actions ------------------------------------------------------- #
 
     def on_action(self, action: Action, digit: int | None) -> bool:
-        dialog = self.get_visible_dialog()
+        dialog = self.top_dialog()
         if dialog is not None:
             if action is Action.BACK:
                 self.close_top_dialog(dialog)
@@ -2015,6 +2015,53 @@ class XlabWindow(Adw.ApplicationWindow):
                 return False
         return True
 
+    # -- pop-up windows ------------------------------------------------------- #
+
+    def show_dialog(self, dlg):
+        """Present a pop-up window so BACK always closes it.
+
+        Each one gets its own key listener (Escape / remote Back / Backspace in an
+        empty field) — if libadwaita shows it as a separate window, the main window
+        never sees those keys — and is tracked so CEC BACK can find it as well.
+        """
+        if not hasattr(self, "_dialogs"):
+            self._dialogs = []
+        ctl = Gtk.EventControllerKey()
+        ctl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ctl.connect("key-pressed", lambda _c, kv, _kc, st: self._dialog_key(dlg, kv, st))
+        dlg.add_controller(ctl)
+        self._dialogs.append(dlg)
+
+        def closed(*_):
+            if dlg in self._dialogs:
+                self._dialogs.remove(dlg)
+            self._check_focus_soon()
+        dlg.connect("closed", closed)
+        dlg.present(self)
+        log.debug("dialog opened: %s", type(dlg).__name__)
+
+    def top_dialog(self):
+        """The pop-up window on top (GTK's view, else our own list)."""
+        d = self.get_visible_dialog()
+        if d is not None:
+            return d
+        for d in reversed(getattr(self, "_dialogs", [])):
+            if d.get_mapped() or d.get_visible():
+                return d
+        return None
+
+    def _dialog_key(self, dlg, keyval, state) -> bool:
+        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK):
+            return False
+        name = Gdk.keyval_name(keyval) or ""
+        focus = self.get_focus() if dlg.get_root() is self else dlg.get_root().get_focus()
+        typing = isinstance(focus, Gtk.Text)
+        if name in ("Escape", "XF86Back") or (name == "BackSpace" and (not typing or not focus.get_text())):
+            log.info("dialog BACK (%s) on %s", name, type(dlg).__name__)
+            self.close_top_dialog(dlg)
+            return True
+        return False
+
     def _close_popover(self) -> bool:
         """Close an open drop-down list (ComboRow) holding focus; ``True`` if there was one."""
         w = self.get_focus()
@@ -2033,7 +2080,7 @@ class XlabWindow(Adw.ApplicationWindow):
         if isinstance(dialog, Adw.PreferencesDialog) and hasattr(dialog, "pop_subpage") and dialog.pop_subpage():
             return
         dialog.close()
-        if self.get_visible_dialog() is dialog and hasattr(dialog, "force_close"):
+        if (self.top_dialog() is dialog or dialog.get_mapped()) and hasattr(dialog, "force_close"):
             dialog.force_close()
         self._check_focus_soon()
 
@@ -2175,7 +2222,7 @@ class RecordingsDialog(Adw.PreferencesDialog):
             db.delete_recording(self.win.conn, r["id"])
             self._fill()
         dlg.connect("response", on_resp)
-        dlg.present(self)
+        self.show_dialog(dlg)
 
 
 class HiddenItemsDialog(Adw.PreferencesDialog):
@@ -2398,7 +2445,7 @@ class PlaylistManager(Adw.PreferencesDialog):
                 self._refresh()
                 self.win.reload()
         dlg.connect("response", on_response)
-        dlg.present(self)
+        self.show_dialog(dlg)
 
     def _import(self, playlist_id: int):
         self.add_toast(Adw.Toast(title="Importing… this can take a minute", timeout=2))

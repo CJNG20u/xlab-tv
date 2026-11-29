@@ -396,7 +396,7 @@ class SettingsPanel(Gtk.Revealer):
         actions = {"switch": lambda: (self.close(), win.switch_profile(p["id"])), "rename": rename,
                    "restrict": restrict, "delete": delete}
         g.connect("response", lambda _d, r: actions.get(r, lambda: None)())
-        g.present(win)
+        win.show_dialog(g)
 
     def _build_parental(self, prefs):
         conn, win = self.win.conn, self.win
