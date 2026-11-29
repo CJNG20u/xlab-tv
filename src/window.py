@@ -372,7 +372,7 @@ class XlabWindow(Adw.ApplicationWindow):
                 key = channel["category_id"] if channel["category_id"] is not None else ALL
                 self.multiview.set_channel(free, channel, channels_for(self.conn, key))
             return
-        if self.mode in ("vod", "catchup", "recording", "timeshift"):
+        if self.mode in ("vod", "catchup", "recording", "timeshift", "trailer"):
             self.stop_media(reopen=False)
         for layer in (self.menu, self.guide, self.vod, self.drawer):
             if layer.is_open():
@@ -675,7 +675,7 @@ class XlabWindow(Adw.ApplicationWindow):
         """Jump to a channel from anywhere (reminders): leave movies / guide / menus."""
         if self.multiview.is_open():
             self.multiview.close()
-        if self.mode in ("vod", "recording", "catchup", "timeshift"):
+        if self.mode in ("vod", "recording", "catchup", "timeshift", "trailer"):
             self.stop_media(reopen=False)
         for layer in (self.menu, self.guide, self.vod, self.drawer):
             if layer.is_open():
@@ -925,6 +925,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self.vod = VodBrowser(
             self.conn,
             on_play=self.play_media,
+            on_trailer=self.play_trailer,
             on_nav=self._on_nav,
             on_closed=self._on_vod_closed,
             toast=lambda t: self.toast(t, 3),
@@ -1144,7 +1145,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _on_playback_error(self, _p, msg):
         self._play_failed = True
-        if self.mode in ("vod", "catchup", "recording", "timeshift") and self.media is not None:
+        if self.mode in ("vod", "catchup", "recording", "timeshift", "trailer") and self.media is not None:
             self.toast(f"{self.media.title}: {msg}")
             self.stop_media()
             return
@@ -1155,13 +1156,13 @@ class XlabWindow(Adw.ApplicationWindow):
         self.guide.set_playing()
 
     def _on_eof(self, _p):
-        if self.mode in ("vod", "catchup", "recording", "timeshift") and self.media is not None:
+        if self.mode in ("vod", "catchup", "recording", "timeshift", "trailer") and self.media is not None:
             self.stop_media(finished=True)
 
     # -- TV Guide ------------------------------------------------------------- #
 
     def open_guide(self):
-        if self.mode in ("vod", "recording", "timeshift"):
+        if self.mode in ("vod", "recording", "timeshift", "trailer"):
             self.stop_media(reopen=False)
             self._resume_live()
         self.vod.close()
@@ -1230,6 +1231,27 @@ class XlabWindow(Adw.ApplicationWindow):
         self._play(rec["path"])
         self.osd.set_media(rec["title"], f'{rec["channel_name"]}  ·  '
                            + time.strftime("%a %d %b %H:%M", time.localtime(rec["start_ts"])))
+        self.osd.show()
+
+    def play_trailer(self, url: str, title: str):
+        """YouTube trailer: in-app through yt-dlp if installed, otherwise the web browser."""
+        if not shutil.which("yt-dlp"):
+            try:
+                Gio.AppInfo.launch_default_for_uri(url, None)
+                self.toast("Trailer opened in your browser (install yt-dlp to play it here)", 4)
+            except GLib.Error as e:
+                self.toast(f"Couldn't open the trailer: {e.message}", 4)
+            return
+        self._end_media()
+        self.mode = "trailer"
+        self.media = PlayRequest(url, f"{title} — trailer", "Trailer", 0, "", 0)
+        self.vod.suspend()
+        self.player.set_pip(None)
+        self._play_failed = False
+        self.splash.set_visible(False)
+        self._play_token = None
+        self.player.play(url, ytdl=True)
+        self.osd.set_media(self.media.title, "Trailer  ·  BACK to return")
         self.osd.show()
 
     def play_media(self, req: PlayRequest):
@@ -1303,6 +1325,8 @@ class XlabWindow(Adw.ApplicationWindow):
         elif mode == "recording":
             self._resume_live()
             self.open_recordings()
+        elif mode == "trailer":
+            self.vod.resume()
         self._check_focus_soon()
 
     def _resume_live(self):
@@ -1424,7 +1448,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self.banner.hide()
         self.osd.hide()
         self.player.set_pip(None)
-        if self.mode in ("live", "catchup", "recording", "timeshift"):
+        if self.mode in ("live", "catchup", "recording", "timeshift", "trailer"):
             self._end_media()
             self.mode = None
             self.player.stop()
@@ -1869,7 +1893,7 @@ class XlabWindow(Adw.ApplicationWindow):
             handled = self._media_action(action, digit, digits=False)
             self.multiview._sync()          # volume / mute go to the tile with the sound
             return handled or True
-        if self.mode in ("vod", "catchup", "recording", "timeshift"):
+        if self.mode in ("vod", "catchup", "recording", "timeshift", "trailer"):
             return self._playback_action(action, digit)
         if self.banner.pills_focused() and self.banner.handle(action):
             return True
@@ -1940,7 +1964,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _playback_action(self, action: Action, digit: int | None) -> bool:
         """Full-screen movie / episode / catch-up / recording / timeshift: seek, pause, BACK out."""
-        vod = self.mode in ("vod", "recording")
+        vod = self.mode in ("vod", "recording", "trailer")
         match action:
             case Action.OK_SHORT | Action.PLAY_PAUSE:
                 self.player.toggle_pause()

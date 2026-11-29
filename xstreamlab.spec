@@ -32,6 +32,7 @@ Requires:       libcec
 Requires:       hicolor-icon-theme
 Requires:       polkit
 Recommends:     /usr/bin/ffmpeg
+Recommends:     yt-dlp
 
 %description
 xStreamLab is a GTK4/libadwaita IPTV player for the living room: TV Guide,

@@ -68,6 +68,12 @@ progressbar.poster-progress trough, progressbar.ep-progress trough { min-height:
 progressbar.poster-progress progress, progressbar.ep-progress progress { min-height: 5px; background-color: #1E90FF; }
 
 .vod-detail { padding: 24px 48px 12px 48px; }
+.detail-backdrop { opacity: 0.45; }
+.detail-shade { background-image: linear-gradient(to right, rgba(11,14,20,0.97) 30%, rgba(11,14,20,0.55) 75%, rgba(11,14,20,0.35)),
+                                  linear-gradient(to top, rgba(11,14,20,0.95), rgba(11,14,20,0.0) 45%); }
+.detail-rating { font-size: 18px; font-weight: 800; color: #0B0E14; background-color: #F5C518;
+                 border-radius: 8px; padding: 2px 10px; }
+.detail-people { font-size: 16px; color: alpha(#E8ECF4, 0.62); }
 .detail-title { font-size: 40px; font-weight: 800; }
 .detail-meta { font-size: 18px; color: alpha(#E8ECF4, 0.65); }
 .detail-plot { font-size: 18px; color: alpha(#E8ECF4, 0.82); }
@@ -154,6 +160,40 @@ def episode_duration(ep: dict) -> float:
             pass
     m = re.match(r"^(\d+):(\d{2}):(\d{2})$", str(info.get("duration") or ""))
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else 0.0
+
+
+def _first(v):
+    if isinstance(v, list):
+        return next((x for x in v if x), None)
+    return v or None
+
+
+def _rating(meta: dict) -> str:
+    """``"7.8"`` from rating / rating_5based / rating_imdb (``""`` if none)."""
+    for key in ("rating", "rating_imdb"):
+        try:
+            r = float(str(meta.get(key) or "").replace(",", "."))
+        except ValueError:
+            continue
+        if r > 0:
+            return f"{r:.1f}".rstrip("0").rstrip(".") if r < 10 else "10"
+    try:
+        r5 = float(meta.get("rating_5based") or 0)
+    except (TypeError, ValueError):
+        r5 = 0
+    return f"{r5 * 2:.1f}" if r5 > 0 else ""
+
+
+def _trailer_url(v) -> str | None:
+    """Panels give a YouTube id (``dQw4w9WgXcQ``) or a full URL."""
+    v = (str(v).strip() if v else "")
+    if not v:
+        return None
+    if re.match(r"^https?://", v):
+        return v
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", v):
+        return f"https://www.youtube.com/watch?v={v}"
+    return None
 
 
 def parse_seasons(info: dict) -> list[tuple[str, list[dict]]]:
@@ -281,12 +321,14 @@ class EpisodeRow(Gtk.Box):
 class VodBrowser(Gtk.Revealer):
     """Callbacks: ``on_play(PlayRequest)``, ``on_nav(name)``, ``on_closed()``, ``toast(text)``."""
 
-    def __init__(self, conn, *, on_play, on_nav, on_closed, toast):
+    def __init__(self, conn, *, on_play, on_nav, on_closed, toast, on_trailer=None):
         super().__init__(transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=150,
                          halign=Gtk.Align.FILL, valign=Gtk.Align.FILL, reveal_child=False)
         self.conn = conn
         self.posters = LogoCache("posters", POSTER_H * 2)
         self._on_play, self._on_nav, self._on_closed, self._toast = on_play, on_nav, on_closed, toast
+        self._on_trailer = on_trailer or (lambda url, title: toast("Trailers aren't available here"))
+        self.backdrops = LogoCache("backdrops", 720)
         self._open = False
         self.kind = "movies"
         self.zone = "grid"           # nav | ribbon | grid | actions | seasons | episodes
@@ -372,8 +414,18 @@ class VodBrowser(Gtk.Revealer):
         over.add_overlay(self.popup)
 
     def _build_detail(self) -> Gtk.Widget:
+        # Backdrop art (faded) behind everything, shaded so text stays readable.
+        root = Gtk.Overlay()
+        self.d_backdrop = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True, hexpand=True, vexpand=True)
+        self.d_backdrop.add_css_class("detail-backdrop")
+        root.set_child(self.d_backdrop)
+        shade = Gtk.Box(hexpand=True, vexpand=True)
+        shade.add_css_class("detail-shade")
+        shade.set_can_target(False)
+        root.add_overlay(shade)
         box = Gtk.Box(spacing=40)
         box.add_css_class("vod-detail")
+        root.add_overlay(box)
         frame = Gtk.Overlay(valign=Gtk.Align.START)
         frame.add_css_class("poster-frame")
         frame.set_size_request(300, 450)
@@ -387,13 +439,20 @@ class VodBrowser(Gtk.Revealer):
 
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True)
         self.d_title = label("", "detail-title", wrap=True, ellipsize=False)
-        self.d_meta = label("", "detail-meta", wrap=True, ellipsize=False)
+        meta_row = Gtk.Box(spacing=14)
+        self.d_rating = label("", "detail-rating", ellipsize=False)
+        self.d_rating.set_valign(Gtk.Align.CENTER)
+        self.d_meta = label("", "detail-meta", wrap=True, ellipsize=False, hexpand=True)
+        meta_row.append(self.d_rating)
+        meta_row.append(self.d_meta)
+        self.d_people = label("", "detail-people", wrap=True, ellipsize=True)
+        self.d_people.set_lines(2)
         self.d_plot = label("", "detail-plot", wrap=True, ellipsize=True)
         self.d_plot.set_lines(5)
         self.d_actions = Gtk.Box(spacing=12, margin_top=8)
         self.d_actions.add_css_class("detail-actions")
         self.d_status = label("", "detail-status")
-        for w in (self.d_title, self.d_meta, self.d_plot, self.d_actions, self.d_status):
+        for w in (self.d_title, meta_row, self.d_plot, self.d_people, self.d_actions, self.d_status):
             col.append(w)
 
         self.season_box = Gtk.Box(spacing=8)
@@ -415,7 +474,7 @@ class VodBrowser(Gtk.Revealer):
                                         child=self.ep_view)
         col.append(self.ep_sw)
         box.append(col)
-        return box
+        return root
 
     # -- open / close ------------------------------------------------------------ #
 
@@ -881,6 +940,10 @@ class VodBrowser(Gtk.Revealer):
         self.d_title.set_label(row["name"])
         self.d_meta.set_label("")
         self.d_plot.set_label("")
+        self.d_people.set_label("")
+        self.d_rating.set_visible(False)
+        self.d_backdrop.set_paintable(None)
+        self._trailer = None
         self.posters.set_picture(self.d_pic, row["logo_url"])
         self._seasons = []
         self._season_buttons = []
@@ -901,16 +964,22 @@ class VodBrowser(Gtk.Revealer):
         if cached is not None:
             self._apply_info(token, cached)
             return
-        client = parsers.client_for(db.get_playlist(self.conn, row["playlist_id"]))
-        if client is None:
+        pl = db.get_playlist(self.conn, row["playlist_id"])
+        client = parsers.client_for(pl)
+        stalker = pl is not None and pl["type"] == "stalker"
+        if client is None and not (stalker and series):
+            # M3U / Stalker movies: show what the playlist told us.
+            self._apply_info(token, {"info": db.channel_info(row)})
             if series:
-                self.d_status.set_label("Episodes need an Xtream Codes playlist")
+                self.d_status.set_label("Episodes need an Xtream Codes or Stalker playlist")
             return
+        self._apply_info(token, {"info": db.channel_info(row)}, loading=True)
         self.d_status.set_label("Loading episodes…" if series else "Loading details…")
 
         def work():
             try:
-                info = (client.get_series_info(row["external_id"]) if series
+                info = (parsers.stalker_series_info(pl, row) if stalker else
+                        client.get_series_info(row["external_id"]) if series
                         else client.get_vod_info(row["external_id"]))
                 err = None
             except Exception as e:  # network / panel errors: show them, keep the page usable
@@ -927,11 +996,15 @@ class VodBrowser(Gtk.Revealer):
             self._apply_info(token, info, err)
         return GLib.SOURCE_REMOVE
 
-    def _apply_info(self, token, info: dict, err: str | None = None):
+    def _apply_info(self, token, info: dict, err: str | None = None, loading: bool = False):
         meta = info.get("info") if isinstance(info.get("info"), dict) else {}
+        if self._detail is None:
+            return
+        meta = {**db.channel_info(self._detail.row), **{k: v for k, v in meta.items() if v not in (None, "", [])}}
         bits = [str(meta.get(k)) for k in ("releasedate", "releaseDate", "year", "genre") if meta.get(k)]
-        if meta.get("rating"):
-            bits.append(f'★ {meta["rating"]}')
+        rating = _rating(meta)
+        self.d_rating.set_label(f"★ {rating}")
+        self.d_rating.set_visible(bool(rating))
         dur = meta.get("duration") or ""
         if dur:
             bits.append(str(dur))
@@ -940,6 +1013,22 @@ class VodBrowser(Gtk.Revealer):
         cover = meta.get("cover_big") or meta.get("movie_image") or meta.get("cover")
         if cover and not self._detail.row["logo_url"]:
             self.posters.set_picture(self.d_pic, cover)
+        people = []
+        if meta.get("director"):
+            people.append(f'Director: {meta["director"]}')
+        cast = meta.get("cast") or meta.get("actors")
+        if cast:
+            names = [c.strip() for c in str(cast).split(",") if c.strip()]
+            people.append("Cast: " + ", ".join(names[:6]) + ("…" if len(names) > 6 else ""))
+        self.d_people.set_label("   ·   ".join(people))
+        self.d_people.set_visible(bool(people))
+        backdrop = _first(meta.get("backdrop_path")) or cover or self._detail.row["logo_url"]
+        if backdrop:
+            self.backdrops.set_picture(self.d_backdrop, backdrop)
+        self._trailer = _trailer_url(meta.get("youtube_trailer") or meta.get("trailer"))
+        if loading:
+            self._render_detail_actions()
+            return
         if self._detail.row["stream_type"] == "series":
             self._seasons = parse_seasons(info)
             clear_box(self.season_box)
@@ -1014,6 +1103,9 @@ class VodBrowser(Gtk.Revealer):
                 else:
                     acts.append((f"Play {tag}", "media-playback-start-symbolic",
                                  lambda: self._play_episode(item_up, 0)))
+        if getattr(self, "_trailer", None):
+            acts.append(("Trailer", "media-playback-start-symbolic",
+                         lambda: self._on_trailer(self._trailer, row["name"])))
         fav = bool((db.get_channel(self.conn, row["id"]) or row)["is_favorite"])
         acts.append(("Remove from My List" if fav else "Add to My List",
                      "starred-symbolic" if fav else "non-starred-symbolic",
@@ -1056,13 +1148,15 @@ class VodBrowser(Gtk.Revealer):
 
     def _play_episode(self, item: EpisodeItem, start: float | None = None):
         row = self._detail.row
-        client = parsers.client_for(db.get_playlist(self.conn, row["playlist_id"]))
-        if client is None:
-            self._toast("Episodes need an Xtream Codes playlist")
-            return
         if start is None:
             start = db.resume_position(item.progress_row)
-        url = client.episode_url(item.episode_id, item.ep.get("container_extension") or "mp4")
+        url = item.ep.get("stream_url")          # Stalker episodes carry their own portal reference
+        if not url:
+            client = parsers.client_for(db.get_playlist(self.conn, row["playlist_id"]))
+            if client is None:
+                self._toast("Episodes need an Xtream Codes or Stalker playlist")
+                return
+            url = client.episode_url(item.episode_id, item.ep.get("container_extension") or "mp4")
         self._on_play(PlayRequest(url, f'{row["name"]}  ·  S{item.season} E{item.number}',
                                   item.title, row["id"], item.episode_id, start))
 

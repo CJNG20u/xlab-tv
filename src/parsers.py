@@ -331,22 +331,81 @@ class StalkerClient:
             js = js.get("data")
         return js if isinstance(js, list) else []
 
-    def create_link(self, cmd: str) -> str:
-        js = self.call("itv", "create_link", cmd=cmd, series="", forced_storage="undefined",
-                       disable_ad="0", download="0")
-        link = (js.get("cmd") if isinstance(js, dict) else None) or cmd
-        link = link.strip()
+    # -- movies & series -------------------------------------------------- #
+
+    MAX_PAGES = 40          # per category; big portals have thousands of titles
+
+    def get_vod_categories(self, kind: str = "vod") -> list[dict]:
+        try:
+            js = self.call(kind, "get_categories")
+        except (StalkerError, PlaylistHTTPError, OSError):
+            return []            # many portals have no separate "series" section
+        return [c for c in js if isinstance(c, dict) and str(c.get("id")) not in ("*", "")] \
+            if isinstance(js, list) else []
+
+    def iter_vod(self, category_id, kind: str = "vod"):
+        """Every item of a movie / series category, page by page."""
+        page, seen = 1, 0
+        while page <= self.MAX_PAGES:
+            js = self.call(kind, "get_ordered_list", category=category_id, genre=category_id,
+                           p=page, sortby="added", fav="0", hd="0", not_ended="0", abc="*")
+            if not isinstance(js, dict):
+                return
+            data = js.get("data") or []
+            if not data:
+                return
+            yield from (d for d in data if isinstance(d, dict))
+            seen += len(data)
+            total = _int(js.get("total_items"))
+            if total and seen >= total:
+                return
+            page += 1
+
+    def get_seasons(self, movie_id, kind: str = "vod") -> list[dict]:
+        """Seasons of a series: items with ``series`` = list of episode numbers and a ``cmd``."""
+        js = self.call(kind, "get_ordered_list", movie_id=movie_id, season_id="0", episode_id="0",
+                       p=1, sortby="added")
+        data = js.get("data") if isinstance(js, dict) else js
+        return [d for d in (data or []) if isinstance(d, dict)]
+
+    def archive_link(self, channel_id, start_ts: int) -> str:
+        """Catch-up: find the portal's programme starting at ``start_ts`` and get its archive link."""
+        day = time.strftime("%Y-%m-%d", time.localtime(start_ts))
+        for page in range(1, 6):
+            js = self.call("epg", "get_simple_data_table", ch_id=channel_id, date=day, p=page)
+            data = js.get("data") if isinstance(js, dict) else None
+            if not data:
+                break
+            for prog in data:
+                st = _int(prog.get("start_timestamp"))
+                if st and abs(st - start_ts) <= 300:
+                    js2 = self.call("tv_archive", "create_link", cmd=f'auto /media/{prog.get("id")}.mpg',
+                                    series="", forced_storage="", disable_ad="0", download="0")
+                    return self._clean_link(js2, "")
+        raise StalkerError("This programme isn't in the portal's archive")
+
+    @staticmethod
+    def _clean_link(js, fallback: str) -> str:
+        link = ((js.get("cmd") if isinstance(js, dict) else None) or fallback).strip()
         if link.lower().startswith(("ffmpeg ", "auto ")):
             link = link.split(" ", 1)[1].strip()
         if not re.match(r"^[a-z]+://", link, re.I):
             raise StalkerError("Portal didn't return a playable link")
         return link
 
+    def create_link(self, cmd: str, kind: str = "itv", series: str = "") -> str:
+        js = self.call(kind, "create_link", cmd=cmd, series=series, forced_storage="undefined",
+                       disable_ad="0", download="0")
+        return self._clean_link(js, cmd)
 
-def stalker_ref(playlist_id: int, cmd: str) -> str:
-    """What a Stalker channel stores as its stream URL; :func:`resolve_url` turns it
-    into a real (short-lived) link when it is played."""
-    return f"{STALKER_SCHEME}{playlist_id}/{urllib.parse.quote(cmd, safe='')}"
+
+def stalker_ref(playlist_id: int, cmd: str, kind: str = "itv", **extra) -> str:
+    """What a Stalker item stores as its stream URL; :func:`resolve_url` turns it into a
+    real (short-lived) link when played. ``kind``: itv / vod / series; ``extra``: e.g.
+    ``series=3`` (episode) or ``archive=<channel id>&start=<ts>`` (catch-up)."""
+    ref = f"{STALKER_SCHEME}{playlist_id}/{urllib.parse.quote(cmd, safe='')}"
+    params = {k: v for k, v in {"type": kind if kind != "itv" else None, **extra}.items() if v not in (None, "")}
+    return ref + ("?" + urllib.parse.urlencode(params) if params else "")
 
 
 _stalker_clients: dict[int, StalkerClient] = {}
@@ -356,7 +415,9 @@ def resolve_url(conn, url: str) -> str:
     """Playable URL for a stored stream URL (Stalker references are resolved; others pass)."""
     if not url or not url.startswith(STALKER_SCHEME):
         return url
-    pid_s, _, cmd_q = url[len(STALKER_SCHEME):].partition("/")
+    pid_s, _, rest = url[len(STALKER_SCHEME):].partition("/")
+    cmd_q, _, query = rest.partition("?")
+    q = dict(urllib.parse.parse_qsl(query))
     pid = int(pid_s)
     pl = db.get_playlist(conn, pid)
     if pl is None:
@@ -364,7 +425,36 @@ def resolve_url(conn, url: str) -> str:
     client = _stalker_clients.get(pid)
     if client is None or client.mac != (normalize_mac(pl["username"] or "") or pl["username"]):
         client = _stalker_clients[pid] = StalkerClient(pl["url"], pl["username"] or "")
-    return client.create_link(urllib.parse.unquote(cmd_q))
+    if "archive" in q:
+        return client.archive_link(q["archive"], int(q["start"]))
+    return client.create_link(urllib.parse.unquote(cmd_q), kind=q.get("type", "itv"),
+                              series=q.get("series", ""))
+
+
+def stalker_client(playlist) -> StalkerClient:
+    client = _stalker_clients.get(playlist["id"])
+    if client is None:
+        client = _stalker_clients[playlist["id"]] = StalkerClient(playlist["url"], playlist["username"] or "")
+    return client
+
+
+def stalker_series_info(playlist, row) -> dict:
+    """Seasons / episodes of a Stalker series in the same shape as Xtream's get_series_info."""
+    info = db.channel_info(row)
+    kind = info.get("_kind", "vod")
+    movie_id = info.get("_id") or row["external_id"]
+    episodes: dict[str, list[dict]] = {}
+    for i, season in enumerate(stalker_client(playlist).get_seasons(movie_id, kind), 1):
+        snum = str(_int(re.sub(r"\D", "", str(season.get("season_number") or season.get("name") or "")), i) or i)
+        nums = season.get("series") or []
+        cmd = season.get("cmd") or ""
+        if not nums and cmd:             # a season item that is itself one episode
+            nums = [1]
+        episodes[snum] = [{
+            "id": f'{season.get("id")}:{n}', "episode_num": n, "season": snum,
+            "title": f"Episode {n}", "stream_url": stalker_ref(playlist["id"], cmd, kind, series=n),
+        } for n in nums]
+    return {"info": info, "episodes": episodes}
 
 
 def import_stalker(conn, playlist_id: int, client: StalkerClient) -> int:
@@ -378,6 +468,14 @@ def import_stalker(conn, playlist_id: int, client: StalkerClient) -> int:
     if "" in used or any(u not in names for u in used):
         order.append("other")
         names["other"] = "Other"
+    vod = _stalker_media(client, playlist_id, "vod")
+    series = _stalker_media(client, playlist_id, "series")
+    # Portals without a separate series section mark series inside the movies list.
+    series_cats = {c: n for c, n in series[0]}
+    for item in [i for i in vod[1] if i.pop("_series", False)]:
+        vod[1].remove(item)
+        series_cats.setdefault(item["category_id"], dict(vod[0]).get(item["category_id"], "Series"))
+        series[1].append(item)
     with db.transaction(conn):
         cat_map = db.sync_categories(conn, playlist_id, "live", [(gid, names[gid]) for gid in order])
         n = db.sync_channels(conn, playlist_id, "live", [
@@ -389,13 +487,64 @@ def import_stalker(conn, playlist_id: int, client: StalkerClient) -> int:
                 "stream_url": stalker_ref(playlist_id, c.get("cmd") or ""),
                 "logo_url": (c.get("logo") or None) if str(c.get("logo") or "").startswith("http") else None,
                 "epg_channel_id": c.get("xmltv_id") or None,
-                "catchup_days": 0,
+                "catchup_days": _archive_days(c),
+                "info": {"_id": c.get("id")},
             }
             for c in sorted(chans, key=lambda c: _int(c.get("number")) or 10 ** 6)
             if c.get("cmd")
         ])
+        for st, (cats, items) in (("vod", vod), ("series", (list(series_cats.items()), series[1]))):
+            cmap = db.sync_categories(conn, playlist_id, st, [(str(k), v) for k, v in cats])
+            db.sync_channels(conn, playlist_id, st, [dict(i, category_id=cmap.get(str(i["category_id"])))
+                                                     for i in items])
         db.touch_playlist(conn, playlist_id)
     return n
+
+
+def _archive_days(c: dict) -> int:
+    if str(c.get("tv_archive") or c.get("archive") or "0") not in ("1", "true", "True"):
+        return 0
+    dur = _int(c.get("tv_archive_duration"))
+    return max(1, round(dur / 24)) if dur > 30 else (dur or 3)   # portals give hours (or days)
+
+
+def _stalker_media(client: "StalkerClient", playlist_id: int, kind: str):
+    """``([(category id, name)], [channel dict…])`` for a portal's movies or series."""
+    cats = client.get_vod_categories(kind)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for cat in cats:
+        try:
+            items = list(client.iter_vod(cat.get("id"), kind))
+        except (StalkerError, PlaylistHTTPError, OSError):
+            continue
+        for it in items:
+            ext = str(it.get("id"))
+            if not ext or ext in seen:
+                continue
+            seen.add(ext)
+            is_series = kind == "series" or str(it.get("is_series") or "0") == "1"
+            poster = it.get("screenshot_uri") or it.get("cover_big") or it.get("pic") or ""
+            if poster.startswith("/"):
+                poster = client.root + poster
+            out.append({
+                "external_id": ext,
+                "category_id": str(cat.get("id")),
+                "name": it.get("name") or it.get("o_name") or f"Title {ext}",
+                "stream_url": None if is_series else stalker_ref(playlist_id, it.get("cmd") or "", kind),
+                "logo_url": poster if poster.startswith("http") else None,
+                "epg_channel_id": None,
+                "catchup_days": 0,
+                "info": {"_id": it.get("id"), "_kind": kind, "plot": it.get("description"),
+                         "year": it.get("year"), "genre": it.get("genres_str"),
+                         "director": it.get("director"), "cast": it.get("actors"),
+                         "rating": it.get("rating_imdb") or it.get("rating_kinopoisk"),
+                         "duration": f'{it.get("time")} min' if _int(it.get("time")) else None,
+                         "cover_big": poster or None, "backdrop_path": it.get("backdrop") or None,
+                         "youtube_trailer": it.get("trailer_url") or None},
+                "_series": is_series and kind == "vod",
+            })
+    return [(str(c.get("id")), c.get("title") or "Unnamed") for c in cats], out
 
 
 def client_for(playlist) -> XtreamClient | None:
@@ -418,6 +567,8 @@ def catchup_url_for(playlist, channel, start_ts: int, end_ts: int) -> str | None
     """
     if channel is None or not channel["catchup_days"]:
         return None
+    if playlist is not None and playlist["type"] == "stalker":
+        return stalker_ref(playlist["id"], "", "itv", archive=channel["external_id"], start=int(start_ts))
     duration_min = max(1, -(-(end_ts - start_ts) // 60))   # ceil
     client = client_for(playlist)
     if client is not None:

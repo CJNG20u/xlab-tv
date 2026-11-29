@@ -9,13 +9,14 @@ and EPG programme titles/descriptions for instant search.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 -- Small key/value store for UI state (last channel, volume, ...). Added in v2;
@@ -246,7 +247,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
                         ("playlists", ("provider_epg_url TEXT", "epg_offset_min INTEGER NOT NULL DEFAULT 0",
                                        # v7: parental lock
                                        "locked INTEGER NOT NULL DEFAULT 0")),
-                        ("categories", ("locked INTEGER NOT NULL DEFAULT 0",))):
+                        ("categories", ("locked INTEGER NOT NULL DEFAULT 0",)),
+                        # v9: provider metadata for movies / series (JSON: plot, cast, rating…)
+                        ("channels", ("info TEXT",))):
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for col in cols:
             if col.split()[0] not in have:
@@ -309,6 +312,15 @@ def set_setting(conn, key: str, value) -> None:
     conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
                  "ON CONFLICT (key) DO UPDATE SET value=excluded.value",
                  (key, None if value is None else str(value)))
+
+
+def channel_info(row) -> dict:
+    """The provider metadata stored with a movie / series (``{}`` if none)."""
+    try:
+        raw = row["info"] if "info" in row.keys() else None
+        return json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def get_channel(conn, channel_id: int) -> sqlite3.Row | None:
@@ -391,7 +403,7 @@ def sync_categories(conn, playlist_id: int, type: str,
 
 
 CHANNEL_FIELDS = ("external_id", "category_id", "name", "stream_url", "logo_url",
-                  "epg_channel_id", "catchup_days")
+                  "epg_channel_id", "catchup_days", "info")
 
 
 def sync_channels(conn, playlist_id: int, stream_type: str, rows: Iterable[dict]) -> int:
@@ -405,6 +417,8 @@ def sync_channels(conn, playlist_id: int, stream_type: str, rows: Iterable[dict]
         seen.append(r["external_id"])
         row = {f: r.get(f) for f in CHANNEL_FIELDS}
         row["catchup_days"] = row["catchup_days"] or 0
+        if isinstance(row["info"], dict):
+            row["info"] = json.dumps({k: v for k, v in row["info"].items() if v not in (None, "", [])})
         params.append((playlist_id, stream_type, pos, *row.values(), row["name"]))
     conn.executemany(
         f"""INSERT INTO channels (playlist_id, stream_type, position, {", ".join(CHANNEL_FIELDS)}, orig_name)
@@ -414,6 +428,7 @@ def sync_channels(conn, playlist_id: int, stream_type: str, rows: Iterable[dict]
                 name=COALESCE(channels.custom_name, excluded.name), orig_name=excluded.name,
                 stream_url=excluded.stream_url, logo_url=excluded.logo_url,
                 epg_channel_id=excluded.epg_channel_id, catchup_days=excluded.catchup_days,
+                info=COALESCE(excluded.info, channels.info),
                 position=excluded.position""",
         params,
     )

@@ -194,9 +194,14 @@ class Player(Gtk.GLArea):
 
     # -- public API ---------------------------------------------------------- #
 
-    def play(self, url: str, start: float | None = None) -> None:
-        """Play ``url``, optionally from ``start`` seconds (VOD resume)."""
+    def play(self, url: str, start: float | None = None, ytdl: bool = False) -> None:
+        """Play ``url``, optionally from ``start`` seconds (VOD resume). ``ytdl``: let mpv
+        resolve a web page (YouTube trailer) through yt-dlp."""
         log.info("play %s%s", url, f" @ {start:.0f}s" if start else "")
+        try:
+            self.mpv["ytdl"] = bool(ytdl)
+        except (mpv.ShutdownError, RuntimeError, AttributeError, TypeError):
+            pass
         self.current_url = url
         self.mpv.pause = False
         if start:

@@ -873,9 +873,34 @@ class FakePortal(BaseHTTPRequestHandler):
                 {"id": "1", "name": "CNN", "number": "1", "cmd": "ffmpeg http://localhost/ch/1",
                  "tv_genre_id": "10", "logo": "/stalker_portal/misc/logos/1.png"},
                 {"id": "3", "name": "Misc", "number": "3", "cmd": "ffmpeg http://localhost/ch/3",
-                 "tv_genre_id": "99"}]}})
+                 "tv_genre_id": "99", "tv_archive": "1", "tv_archive_duration": "168"}]}})
+        typ = q.get("type")
+        if typ == "vod" and action == "get_categories":
+            return self._send({"js": [{"id": "*", "title": "All"}, {"id": "5", "title": "Action"}]})
+        if typ == "series" and action == "get_categories":
+            return self._send({"js": [{"id": "8", "title": "Drama"}]})
+        if action == "get_ordered_list" and q.get("movie_id"):
+            return self._send({"js": {"data": [
+                {"id": "s1", "name": "Season 1", "series": [1, 2, 3], "cmd": "/media/show-s1.mpg"},
+                {"id": "s2", "name": "Season 2", "series": [1], "cmd": "/media/show-s2.mpg"}]}})
+        if typ == "vod" and action == "get_ordered_list":
+            page = int(q.get("p", 1))
+            items = [{"id": "100", "name": "Big Movie", "cmd": "/media/100.mpg", "description": "Boom.",
+                      "year": "2024", "rating_imdb": "7.8", "actors": "A, B", "director": "D",
+                      "screenshot_uri": "/stalker_portal/screenshots/100.jpg", "time": "121"},
+                     {"id": "101", "name": "Old Show", "cmd": "", "is_series": "1"}] if page == 1 else \
+                    [{"id": "102", "name": "Second Page Movie", "cmd": "/media/102.mpg"}] if page == 2 else []
+            return self._send({"js": {"total_items": 3, "data": items}})
+        if typ == "series" and action == "get_ordered_list":
+            return self._send({"js": {"total_items": 1, "data": [{"id": "200", "name": "New Show"}]}})
+        if typ == "epg" and action == "get_simple_data_table":
+            return self._send({"js": {"data": [{"id": "777", "start_timestamp": "1700000000"}]}})
+        if typ == "tv_archive" and action == "create_link":
+            return self._send({"js": {"cmd": "auto http://cdn.example/archive/" + q["cmd"].split("/")[-1]}})
         if action == "create_link":
             cid = q["cmd"].rsplit("/", 1)[-1]
+            if typ == "vod":
+                return self._send({"js": {"cmd": f"ffmpeg http://cdn.example/vod/{cid}?ep={q.get('series', '')}"}})
             return self._send({"js": {"cmd": f"ffmpeg http://cdn.example/live/{cid}.ts?token=abc"}})
         self._send({"js": None})
 
@@ -1004,3 +1029,43 @@ class FrameRateTest(unittest.TestCase):
             self.assertEqual(calls[-1][-1], "60.00")
         finally:
             display.subprocess.run = orig
+
+
+class StalkerVodTest(StalkerTest):
+    def test_import_and_resolve(self):      # (covered by StalkerTest)
+        pass
+
+    def test_wrong_mac(self):
+        pass
+
+    def test_v7_database_gets_stalker_type(self):
+        pass
+
+    def test_mac(self):
+        pass
+
+    def test_movies_series_and_catchup(self):
+        pid = db.add_playlist(self.conn, "Portal", "stalker", self.portal, "00:1A:79:12:34:56")
+        parsers.import_stalker(self.conn, pid, parsers.StalkerClient(self.portal, "00:1A:79:12:34:56"))
+        movies = db.list_media(self.conn, "vod")
+        self.assertEqual([m["name"] for m in movies], ["Big Movie", "Second Page Movie"])   # paged
+        big = movies[0]
+        info = db.channel_info(big)
+        self.assertEqual((info["rating"], info["cast"], info["year"]), ("7.8", "A, B", "2024"))
+        self.assertTrue(big["logo_url"].startswith("http://127.0.0.1"))          # relative poster fixed
+        self.assertEqual(parsers.resolve_url(self.conn, big["stream_url"]), "http://cdn.example/vod/100.mpg?ep=")
+
+        shows = db.list_media(self.conn, "series")
+        self.assertEqual(sorted(s["name"] for s in shows), ["New Show", "Old Show"])   # both styles
+        show = next(s for s in shows if s["name"] == "Old Show")
+        pl = db.get_playlist(self.conn, pid)
+        si = parsers.stalker_series_info(pl, show)
+        self.assertEqual(sorted(si["episodes"]), ["1", "2"])
+        self.assertEqual([e["episode_num"] for e in si["episodes"]["1"]], [1, 2, 3])
+        ep2 = si["episodes"]["1"][1]
+        self.assertEqual(parsers.resolve_url(self.conn, ep2["stream_url"]), "http://cdn.example/vod/show-s1.mpg?ep=2")
+
+        misc = next(c for c in db.list_live_channels(self.conn) if c["name"] == "Misc")
+        self.assertEqual(misc["catchup_days"], 7)                               # 168 h
+        ref = parsers.catchup_url_for(pl, misc, 1700000000, 1700003600)
+        self.assertEqual(parsers.resolve_url(self.conn, ref), "http://cdn.example/archive/777.mpg")
