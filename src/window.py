@@ -38,7 +38,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import db, parsers  # noqa: E402
 from .overlays import CSS as OVERLAY_CSS  # noqa: E402
-from .overlays.channel_drawer import (ALL, FAVORITES, ChannelDrawer, ChannelMenu,  # noqa: E402
+from .overlays.channel_drawer import (ALL, FAVORITES, GROUP_PREFIX, ChannelDrawer, ChannelMenu,  # noqa: E402
                                       MenuItem, channels_for)
 from .overlays.common import LogoCache, contains, fmt_time, label, now_next, stream_stats  # noqa: E402
 from .overlays.info_banner import InfoBanner  # noqa: E402
@@ -169,6 +169,12 @@ class XlabWindow(Adw.ApplicationWindow):
             buffer_mb=self.setting("buffer_mb", 64),
             audio_delay_ms=self.setting("audio_delay_ms", 0),
         )
+
+    def open_hidden_items(self):
+        dlg = HiddenItemsDialog(self)
+        dlg.connect("closed", lambda *_: (self._after_edit(), self.vod.reload(), self._check_focus_soon()))
+        dlg.present(self)
+        self._check_focus_soon()
 
     def open_settings(self):
         dlg = SettingsDialog(self)
@@ -335,6 +341,7 @@ class XlabWindow(Adw.ApplicationWindow):
             is_blocked=lambda: self.menu.is_open() or self.get_visible_dialog() is not None,
             on_closed=self._check_focus_soon,
             on_media=self.open_media_item,
+            on_cat_menu=self.open_category_menu,
         )
         overlay.add_overlay(self.drawer)
 
@@ -727,6 +734,15 @@ class XlabWindow(Adw.ApplicationWindow):
         items.append(track_item("audio"))
         idx["subtitles"] = len(items)
         items.append(track_item("subtitles"))
+        items.append(MenuItem("Rename Channel", lambda: self._rename_channel(channel)))
+        items.append(MenuItem("Add to Group…", lambda: self._group_picker(channel)))
+        gkey = self.drawer.cat_key if self.drawer.is_open() else self.zap_key
+        if isinstance(gkey, str) and gkey.startswith(GROUP_PREFIX):
+            gid = int(gkey[len(GROUP_PREFIX):])
+            if gid in db.channel_groups(self.conn, channel["id"]):
+                items += [MenuItem("Move Up in Group", lambda: self._move_in_group(gid, channel, -1)),
+                          MenuItem("Move Down in Group", lambda: self._move_in_group(gid, channel, 1)),
+                          MenuItem("Remove from Group", lambda: self._remove_from_group(gid, channel))]
         items += [MenuItem("Hide Channel", lambda: self.hide_channel(channel)),
                   MenuItem("Channel Info", None)]
 
@@ -752,6 +768,161 @@ class XlabWindow(Adw.ApplicationWindow):
             self.banner.hide()
         self.menu.open(channel["name"], subtitle, items, rows,
                        cur["description"] if cur else None, page)
+
+    # -- channel & group editing ------------------------------------------------ #
+
+    def ask_text(self, heading: str, initial: str, on_ok, body: str | None = None,
+                 ok_label: str = "Save"):
+        """Small text prompt (keyboard / phone remote). ``on_ok(text)`` on Save or Enter."""
+        dlg = Adw.AlertDialog(heading=heading, body=body or "")
+        entry = Gtk.Entry(text=initial, activates_default=False)
+        entry.select_region(0, -1)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", ok_label)
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+        dlg.set_close_response("cancel")
+        done = {"v": False}
+
+        def finish(ok):
+            if done["v"]:
+                return
+            done["v"] = True
+            if ok:
+                on_ok(entry.get_text())
+
+        dlg.connect("response", lambda _d, r: finish(r == "ok"))
+        entry.connect("activate", lambda *_: (finish(True), dlg.close()))
+        dlg.connect("closed", lambda *_: self._check_focus_soon())
+        dlg.present(self)
+        GLib.idle_add(lambda: entry.grab_focus() and False)
+
+    def _after_edit(self):
+        """Channels / groups changed: refresh the zap list, drawer and guide in place."""
+        try:
+            self.zap_list = channels_for(self.conn, self.zap_key)
+        except (TypeError, ValueError):
+            self.zap_key, self.zap_list = ALL, channels_for(self.conn, ALL)
+        self._refresh_current()
+        self.drawer.reload()
+        self.guide.reload()
+
+    def _rename_channel(self, channel):
+        orig = channel["orig_name"] if "orig_name" in channel.keys() else None
+        body = f"Leave empty to use the playlist name ({orig})" if orig else "Leave empty to reset"
+
+        def save(text):
+            db.rename_channel(self.conn, channel["id"], text)
+            self.toast("Channel renamed" if text.strip() else "Name reset", 2)
+            self._after_edit()
+        self.ask_text("Rename channel", channel["name"], save, body)
+
+    def _group_picker(self, channel):
+        member = set(db.channel_groups(self.conn, channel["id"]))
+        items = []
+        for g in db.list_groups(self.conn):
+            def toggle(g=g):
+                if g["id"] in member:
+                    db.remove_from_group(self.conn, g["id"], channel["id"])
+                    self.toast(f'Removed from {g["name"]}', 2)
+                else:
+                    db.add_to_group(self.conn, g["id"], channel["id"])
+                    self.toast(f'Added to {g["name"]}', 2)
+                self._after_edit()
+            items.append(MenuItem(("✓ " if g["id"] in member else "") + g["name"], toggle))
+
+        def new_group():
+            n = len(db.list_groups(self.conn)) + 1
+
+            def create(text):
+                gid = db.create_group(self.conn, text or f"My Group {n}")
+                db.add_to_group(self.conn, gid, channel["id"])
+                self.toast(f'Added to {db.get_group(self.conn, gid)["name"]}', 2)
+                self._after_edit()
+            self.ask_text("New group", f"My Group {n}", create, ok_label="Create")
+        items.append(MenuItem("＋ New group…", new_group))
+        self.menu.open(channel["name"], "Add to group", items, [], None)
+
+    def _move_in_group(self, gid, channel, step):
+        if db.move_in_group(self.conn, gid, channel["id"], step):
+            self._after_edit()
+
+    def _remove_from_group(self, gid, channel):
+        db.remove_from_group(self.conn, gid, channel["id"])
+        self.toast("Removed from group", 2)
+        self._after_edit()
+
+    def open_category_menu(self, key, title: str):
+        self.remote.after_ok_release(lambda: self._open_category_menu(key, title))
+
+    def _open_category_menu(self, key, title: str):
+        if isinstance(key, str) and key.startswith(GROUP_PREFIX):
+            gid = int(key[len(GROUP_PREFIX):])
+            g = db.get_group(self.conn, gid)
+            if g is None:
+                return
+
+            def rename():
+                self.ask_text("Rename group", g["name"],
+                              lambda t: (db.rename_group(self.conn, gid, t), self._after_edit()))
+
+            def delete():
+                dlg = Adw.AlertDialog(heading=f'Delete “{g["name"]}”?',
+                                      body="Only the group is removed; its channels stay in their playlists.")
+                dlg.add_response("cancel", "Cancel")
+                dlg.add_response("delete", "Delete")
+                dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+                dlg.set_close_response("cancel")
+
+                def on_resp(_d, r):
+                    if r == "delete":
+                        db.delete_group(self.conn, gid)
+                        if self.zap_key == key:
+                            self.zap_key = ALL
+                        self._after_edit()
+                dlg.connect("response", on_resp)
+                dlg.connect("closed", lambda *_: self._check_focus_soon())
+                dlg.present(self)
+
+            items = [MenuItem("Rename Group", rename),
+                     MenuItem("Move Up", lambda: db.move_group(self.conn, gid, -1) and self._after_edit(),
+                              keep_open=True),
+                     MenuItem("Move Down", lambda: db.move_group(self.conn, gid, 1) and self._after_edit(),
+                              keep_open=True),
+                     MenuItem("Delete Group", delete)]
+            self.menu.open(title, "My group", items, [], None)
+            return
+
+        cat = self.conn.execute("SELECT * FROM categories WHERE id=?", (key,)).fetchone()
+        if cat is None:
+            return
+
+        def rename():
+            body = f'Leave empty to use the playlist name ({cat["orig_name"]})' if cat["orig_name"] else None
+            self.ask_text("Rename group", cat["name"],
+                          lambda t: (db.rename_category(self.conn, cat["id"], t), self._after_edit()), body)
+
+        def hide():
+            db.set_category_hidden(self.conn, cat["id"], True)
+            self.toast(f'Hidden: {cat["name"]} — unhide it in Settings', 3)
+            if self.zap_key == cat["id"]:
+                self.zap_key = ALL
+            self._after_edit()
+
+        def reset_order():
+            db.reset_category_order(self.conn, cat["playlist_id"], "live")
+            self.toast("Group order reset", 2)
+            self._after_edit()
+
+        items = [MenuItem("Rename Group", rename),
+                 MenuItem("Move Up", lambda: db.move_category(self.conn, cat["id"], -1) and self._after_edit(),
+                          keep_open=True),
+                 MenuItem("Move Down", lambda: db.move_category(self.conn, cat["id"], 1) and self._after_edit(),
+                          keep_open=True),
+                 MenuItem("Reset Group Order", reset_order),
+                 MenuItem("Hide Group", hide)]
+        self.menu.open(title, "Group options", items, [], None)
 
     def _on_menu_closed(self):
         if self.drawer.is_open():
@@ -1045,6 +1216,10 @@ class SettingsDialog(Adw.PreferencesDialog):
             if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Manage playlists", activatable=True)
         playlists.connect("activated", lambda *_: self._open_playlists())
         general.add(playlists)
+        hidden = Adw.ButtonRow(title="Hidden channels & groups", end_icon_name="go-next-symbolic") \
+            if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Hidden channels & groups", activatable=True)
+        hidden.connect("activated", lambda *_: self._open_hidden())
+        general.add(hidden)
         self._combo(general, "Refresh playlists & guide", "Re-download automatically in the background",
                     REFRESH_CHOICES, win.setting("auto_refresh_h", 0), self._set_refresh)
         left = int((win.sleep_until - time.time()) // 60) + 1 if win.sleep_until else 0
@@ -1086,9 +1261,67 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.win.set_sleep_timer(minutes)
         self.sleep_row.set_subtitle(f"Stops in {minutes} min" if minutes else "Stop playback after a while")
 
+    def _open_hidden(self):
+        self.close()
+        GLib.idle_add(lambda: self.win.open_hidden_items() and False)
+
     def _open_playlists(self):
         self.close()
         GLib.idle_add(lambda: self.win.open_playlist_manager() and False)
+
+
+class HiddenItemsDialog(Adw.PreferencesDialog):
+    """Everything hidden with "Hide Channel" / "Hide Group"; OK on a row unhides it."""
+
+    KIND = {"live": "Live TV", "vod": "Movies", "series": "Series"}
+
+    def __init__(self, win: XlabWindow):
+        super().__init__(title="Hidden channels & groups")
+        self.win = win
+        self.set_search_enabled(False)
+        page = Adw.PreferencesPage()
+        self.add(page)
+        self.groups = Adw.PreferencesGroup(title="Hidden groups")
+        self.chans = Adw.PreferencesGroup(title="Hidden channels")
+        page.add(self.groups)
+        page.add(self.chans)
+        self._rows: list = []
+        self._fill()
+
+    def _fill(self):
+        for group, row in self._rows:
+            group.remove(row)
+        self._rows.clear()
+        conn = self.win.conn
+        cats = db.list_hidden_categories(conn)
+        chans = db.list_hidden_channels(conn)
+        for c in cats:
+            self._add(self.groups, c["name"], self.KIND.get(c["type"], c["type"]),
+                      lambda c=c: db.set_category_hidden(conn, c["id"], False))
+        for c in chans:
+            sub = self.KIND.get(c["stream_type"], "")
+            if c["category_name"]:
+                sub += f' · {c["category_name"]}'
+            self._add(self.chans, c["name"], sub, lambda c=c: db.set_channel_hidden(conn, c["id"], False))
+        if not cats:
+            self._add(self.groups, "No hidden groups", "Hold OK on a group in the channel list to hide it", None)
+        if not chans:
+            self._add(self.chans, "No hidden channels", "Hold OK on a channel to hide it", None)
+
+    def _add(self, group, title, subtitle, unhide):
+        row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(subtitle))
+        if unhide is not None:
+            btn = Gtk.Button(label="Unhide", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda *_: self._unhide(unhide, title))
+            row.add_suffix(btn)
+            row.set_activatable_widget(btn)
+        group.add(row)
+        self._rows.append((group, row))
+
+    def _unhide(self, fn, title):
+        fn()
+        self.add_toast(Adw.Toast(title=f"Unhidden: {GLib.markup_escape_text(title)}", timeout=2))
+        self._fill()
 
 
 # --------------------------------------------------------------------------- #

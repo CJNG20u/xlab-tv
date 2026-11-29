@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 -- Small key/value store for UI state (last channel, volume, ...). Added in v2;
@@ -95,6 +95,19 @@ CREATE TABLE IF NOT EXISTS watch_progress (
 );
 CREATE INDEX IF NOT EXISTS idx_progress_recent ON watch_progress (updated_at);
 
+-- User-made channel groups (v4), shown after Favorites / All Channels.
+CREATE TABLE IF NOT EXISTS custom_groups (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT NOT NULL,
+    position  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS custom_group_items (
+    group_id    INTEGER NOT NULL REFERENCES custom_groups(id) ON DELETE CASCADE,
+    channel_id  INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, channel_id)
+);
+
 -- FTS5 external-content indexes, kept in sync by triggers.
 CREATE VIRTUAL TABLE IF NOT EXISTS channels_fts USING fts5 (
     name,
@@ -162,6 +175,13 @@ def init_schema(conn: sqlite3.Connection) -> None:
     if version >= SCHEMA_VERSION:
         return
     conn.executescript(SCHEMA)
+    # v4: user renames and group order, kept across playlist refreshes.
+    for table, cols in (("categories", ("custom_name TEXT", "orig_name TEXT", "user_position INTEGER")),
+                        ("channels", ("custom_name TEXT", "orig_name TEXT"))):
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for col in cols:
+            if col.split()[0] not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -253,11 +273,12 @@ def sync_categories(conn, playlist_id: int, type: str,
     """
     rows = list(rows)
     conn.executemany(
-        """INSERT INTO categories (playlist_id, external_id, name, type, position)
-           VALUES (?,?,?,?,?)
+        """INSERT INTO categories (playlist_id, external_id, name, orig_name, type, position)
+           VALUES (?,?,?,?,?,?)
            ON CONFLICT (playlist_id, type, external_id)
-           DO UPDATE SET name=excluded.name, position=excluded.position""",
-        [(playlist_id, ext, name, type, pos) for pos, (ext, name) in enumerate(rows)],
+           DO UPDATE SET name=COALESCE(categories.custom_name, excluded.name),
+                         orig_name=excluded.name, position=excluded.position""",
+        [(playlist_id, ext, name, name, type, pos) for pos, (ext, name) in enumerate(rows)],
     )
     _delete_missing(conn, "categories", "type", playlist_id, type, [ext for ext, _ in rows])
     return {
@@ -282,12 +303,13 @@ def sync_channels(conn, playlist_id: int, stream_type: str, rows: Iterable[dict]
         seen.append(r["external_id"])
         row = {f: r.get(f) for f in CHANNEL_FIELDS}
         row["catchup_days"] = row["catchup_days"] or 0
-        params.append((playlist_id, stream_type, pos, *row.values()))
+        params.append((playlist_id, stream_type, pos, *row.values(), row["name"]))
     conn.executemany(
-        f"""INSERT INTO channels (playlist_id, stream_type, position, {", ".join(CHANNEL_FIELDS)})
-            VALUES (?,?,?,{",".join("?" * len(CHANNEL_FIELDS))})
+        f"""INSERT INTO channels (playlist_id, stream_type, position, {", ".join(CHANNEL_FIELDS)}, orig_name)
+            VALUES (?,?,?,{",".join("?" * len(CHANNEL_FIELDS))},?)
             ON CONFLICT (playlist_id, stream_type, external_id) DO UPDATE SET
-                category_id=excluded.category_id, name=excluded.name,
+                category_id=excluded.category_id,
+                name=COALESCE(channels.custom_name, excluded.name), orig_name=excluded.name,
                 stream_url=excluded.stream_url, logo_url=excluded.logo_url,
                 epg_channel_id=excluded.epg_channel_id, catchup_days=excluded.catchup_days,
                 position=excluded.position""",
@@ -314,12 +336,17 @@ def _delete_missing(conn, table: str, type_col: str, playlist_id: int, type: str
 # Browsing / user state
 # --------------------------------------------------------------------------- #
 
+# User order first (Move up/down), then the provider's; categories the provider adds
+# later land after the ones the user arranged.
+CAT_ORDER = "COALESCE(g.user_position, 100000 + g.position, 1e9)"
+
+
 def list_categories(conn, playlist_id: int, type: str = "live",
                     include_hidden: bool = False) -> list[sqlite3.Row]:
     sql = "SELECT * FROM categories WHERE playlist_id=? AND type=?"
     if not include_hidden:
         sql += " AND hidden=0"
-    return conn.execute(sql + " ORDER BY position", (playlist_id, type)).fetchall()
+    return conn.execute(sql + f" ORDER BY {CAT_ORDER.replace('g.', '')}", (playlist_id, type)).fetchall()
 
 
 def list_channels(conn, category_id: int, include_hidden: bool = False) -> list[sqlite3.Row]:
@@ -334,7 +361,7 @@ def list_live_channels(conn) -> list[sqlite3.Row]:
     return conn.execute(
         """SELECT c.* FROM channels c LEFT JOIN categories g ON g.id = c.category_id
            WHERE c.stream_type='live' AND c.hidden=0 AND COALESCE(g.hidden, 0)=0
-           ORDER BY c.playlist_id, COALESCE(g.position, 1e9), c.position"""
+           ORDER BY c.playlist_id, """ + CAT_ORDER + """, c.position"""
     ).fetchall()
 
 
@@ -365,6 +392,134 @@ def set_category_hidden(conn, category_id: int, hidden: bool = True) -> None:
     conn.execute("UPDATE categories SET hidden=? WHERE id=?", (int(hidden), category_id))
 
 
+def rename_channel(conn, channel_id: int, name: str | None) -> None:
+    """Give a channel your own name (``None``/empty restores the playlist's)."""
+    name = (name or "").strip() or None
+    conn.execute("UPDATE channels SET custom_name=?, name=COALESCE(?, orig_name, name) WHERE id=?",
+                 (name, name, channel_id))
+
+
+def rename_category(conn, category_id: int, name: str | None) -> None:
+    name = (name or "").strip() or None
+    conn.execute("UPDATE categories SET custom_name=?, name=COALESCE(?, orig_name, name) WHERE id=?",
+                 (name, name, category_id))
+
+
+def move_category(conn, category_id: int, step: int) -> bool:
+    """Move a group up (``-1``) or down (``+1``) among its playlist's groups of the same type."""
+    cat = conn.execute("SELECT playlist_id, type FROM categories WHERE id=?", (category_id,)).fetchone()
+    if cat is None:
+        return False
+    ids = [r[0] for r in conn.execute(
+        f"SELECT id FROM categories g WHERE playlist_id=? AND type=? ORDER BY {CAT_ORDER}",
+        (cat[0], cat[1]))]
+    i = ids.index(category_id)
+    j = i + step
+    if not 0 <= j < len(ids):
+        return False
+    ids[i], ids[j] = ids[j], ids[i]
+    with transaction(conn):
+        conn.executemany("UPDATE categories SET user_position=? WHERE id=?",
+                         [(pos, cid) for pos, cid in enumerate(ids)])
+    return True
+
+
+def reset_category_order(conn, playlist_id: int, type: str = "live") -> None:
+    conn.execute("UPDATE categories SET user_position=NULL WHERE playlist_id=? AND type=?",
+                 (playlist_id, type))
+
+
+def list_hidden_channels(conn) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT c.*, g.name AS category_name FROM channels c
+           LEFT JOIN categories g ON g.id = c.category_id
+           WHERE c.hidden=1 ORDER BY c.stream_type, c.name""").fetchall()
+
+
+def list_hidden_categories(conn) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM categories WHERE hidden=1 ORDER BY type, name").fetchall()
+
+
+# -- custom groups ------------------------------------------------------------ #
+
+def list_groups(conn) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT g.*, (SELECT COUNT(*) FROM custom_group_items i JOIN channels c ON c.id=i.channel_id
+                        WHERE i.group_id=g.id AND c.hidden=0) AS count
+           FROM custom_groups g ORDER BY g.position, g.id""").fetchall()
+
+
+def get_group(conn, group_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM custom_groups WHERE id=?", (group_id,)).fetchone()
+
+
+def create_group(conn, name: str) -> int:
+    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM custom_groups").fetchone()[0]
+    return conn.execute("INSERT INTO custom_groups (name, position) VALUES (?, ?)",
+                        (name.strip() or "My Group", pos)).lastrowid
+
+
+def rename_group(conn, group_id: int, name: str) -> None:
+    if name.strip():
+        conn.execute("UPDATE custom_groups SET name=? WHERE id=?", (name.strip(), group_id))
+
+
+def delete_group(conn, group_id: int) -> None:
+    conn.execute("DELETE FROM custom_groups WHERE id=?", (group_id,))
+
+
+def move_group(conn, group_id: int, step: int) -> bool:
+    ids = [r["id"] for r in list_groups(conn)]
+    i = ids.index(group_id)
+    j = i + step
+    if not 0 <= j < len(ids):
+        return False
+    ids[i], ids[j] = ids[j], ids[i]
+    conn.executemany("UPDATE custom_groups SET position=? WHERE id=?",
+                     [(pos, gid) for pos, gid in enumerate(ids)])
+    return True
+
+
+def add_to_group(conn, group_id: int, channel_id: int) -> bool:
+    """Append a channel to a group; ``False`` if it was already there."""
+    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM custom_group_items WHERE group_id=?",
+                       (group_id,)).fetchone()[0]
+    cur = conn.execute("INSERT OR IGNORE INTO custom_group_items (group_id, channel_id, position) "
+                       "VALUES (?,?,?)", (group_id, channel_id, pos))
+    return cur.rowcount > 0
+
+
+def remove_from_group(conn, group_id: int, channel_id: int) -> None:
+    conn.execute("DELETE FROM custom_group_items WHERE group_id=? AND channel_id=?",
+                 (group_id, channel_id))
+
+
+def move_in_group(conn, group_id: int, channel_id: int, step: int) -> bool:
+    ids = [r[0] for r in conn.execute(
+        "SELECT channel_id FROM custom_group_items WHERE group_id=? ORDER BY position", (group_id,))]
+    if channel_id not in ids:
+        return False
+    i = ids.index(channel_id)
+    j = i + step
+    if not 0 <= j < len(ids):
+        return False
+    ids[i], ids[j] = ids[j], ids[i]
+    conn.executemany("UPDATE custom_group_items SET position=? WHERE group_id=? AND channel_id=?",
+                     [(pos, group_id, cid) for pos, cid in enumerate(ids)])
+    return True
+
+
+def group_channels(conn, group_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT c.* FROM custom_group_items i JOIN channels c ON c.id = i.channel_id
+           WHERE i.group_id=? AND c.hidden=0 ORDER BY i.position""", (group_id,)).fetchall()
+
+
+def channel_groups(conn, channel_id: int) -> list[int]:
+    return [r[0] for r in conn.execute(
+        "SELECT group_id FROM custom_group_items WHERE channel_id=?", (channel_id,))]
+
+
 def list_media(conn, stream_type: str, category_id: int | None = None) -> list[sqlite3.Row]:
     """Visible VOD (``'vod'``) or series (``'series'``) items, optionally for one category."""
     sql = """SELECT c.* FROM channels c LEFT JOIN categories g ON g.id = c.category_id
@@ -373,7 +528,7 @@ def list_media(conn, stream_type: str, category_id: int | None = None) -> list[s
     if category_id is not None:
         sql += " AND c.category_id=?"
         args.append(category_id)
-    sql += " ORDER BY c.playlist_id, COALESCE(g.position, 1e9), c.position"
+    sql += f" ORDER BY c.playlist_id, {CAT_ORDER}, c.position"
     return conn.execute(sql, args).fetchall()
 
 

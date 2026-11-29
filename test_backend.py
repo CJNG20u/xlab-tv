@@ -494,3 +494,89 @@ class EditPlaylistTest(unittest.TestCase):
             self.assertEqual((pl["name"], pl["type"], pl["url"], pl["username"], pl["epg_url"]),
                              ("New", "xtream", "http://b:8080", "u", "http://b/epg.xml"))
             conn.close()
+
+
+class EditingTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.conn = db.connect(Path(self.d.name) / "t.db")
+        self.pid = db.add_playlist(self.conn, "P", "m3u", "http://x/list.m3u")
+        self._sync([("a", "News"), ("b", "Sports"), ("c", "Kids")])
+
+    def tearDown(self):
+        self.conn.close()
+        self.d.cleanup()
+
+    def _sync(self, cats, chans=(("1", "a", "CNN"), ("2", "b", "ESPN"), ("3", "c", "Cartoons"))):
+        with db.transaction(self.conn):
+            m = db.sync_categories(self.conn, self.pid, "live", cats)
+            db.sync_channels(self.conn, self.pid, "live", [
+                {"external_id": e, "category_id": m[c], "name": n, "stream_url": f"http://s/{e}"}
+                for e, c, n in chans])
+
+    def _cats(self):
+        return [c["name"] for c in db.list_categories(self.conn, self.pid, "live")]
+
+    def _ch(self, ext):
+        return self.conn.execute("SELECT * FROM channels WHERE external_id=?", (ext,)).fetchone()
+
+    def test_rename_survives_refresh_and_resets(self):
+        db.rename_channel(self.conn, self._ch("1")["id"], "My News")
+        cat = db.list_categories(self.conn, self.pid, "live")[0]
+        db.rename_category(self.conn, cat["id"], "Headlines")
+        self._sync([("a", "News"), ("b", "Sports"), ("c", "Kids")])
+        self.assertEqual(self._ch("1")["name"], "My News")
+        self.assertEqual(self._cats()[0], "Headlines")
+        self.assertEqual([r["name"] for r in db.search_channels(self.conn, "my news")], ["My News"])
+        db.rename_channel(self.conn, self._ch("1")["id"], "")
+        db.rename_category(self.conn, cat["id"], None)
+        self.assertEqual(self._ch("1")["name"], "CNN")
+        self.assertEqual(self._cats()[0], "News")
+
+    def test_move_category_survives_refresh(self):
+        kids = db.list_categories(self.conn, self.pid, "live")[2]
+        self.assertTrue(db.move_category(self.conn, kids["id"], -1))
+        self.assertTrue(db.move_category(self.conn, kids["id"], -1))
+        self.assertFalse(db.move_category(self.conn, kids["id"], -1))
+        self.assertEqual(self._cats(), ["Kids", "News", "Sports"])
+        self._sync([("a", "News"), ("b", "Sports"), ("c", "Kids"), ("d", "Movies")])
+        self.assertEqual(self._cats(), ["Kids", "News", "Sports", "Movies"])
+        self.assertEqual([c["name"] for c in db.list_live_channels(self.conn)], ["Cartoons", "CNN", "ESPN"])
+        db.reset_category_order(self.conn, self.pid)
+        self.assertEqual(self._cats(), ["News", "Sports", "Kids", "Movies"])
+
+    def test_custom_groups(self):
+        g = db.create_group(self.conn, "Evening")
+        for ext in ("2", "1"):
+            self.assertTrue(db.add_to_group(self.conn, g, self._ch(ext)["id"]))
+        self.assertFalse(db.add_to_group(self.conn, g, self._ch("1")["id"]))
+        self.assertEqual([c["name"] for c in db.group_channels(self.conn, g)], ["ESPN", "CNN"])
+        db.move_in_group(self.conn, g, self._ch("1")["id"], -1)
+        self.assertEqual([c["name"] for c in db.group_channels(self.conn, g)], ["CNN", "ESPN"])
+        self.assertEqual(db.list_groups(self.conn)[0]["count"], 2)
+        self._sync([("a", "News"), ("b", "Sports"), ("c", "Kids")])   # refresh keeps membership
+        self.assertEqual(len(db.group_channels(self.conn, g)), 2)
+        db.delete_group(self.conn, g)
+        self.assertEqual(db.list_groups(self.conn), [])
+        self.assertIsNotNone(self._ch("1"))
+
+    def test_hidden_lists(self):
+        db.set_channel_hidden(self.conn, self._ch("3")["id"], True)
+        cat = db.list_categories(self.conn, self.pid, "live")[1]
+        db.set_category_hidden(self.conn, cat["id"], True)
+        self.assertEqual([c["name"] for c in db.list_hidden_channels(self.conn)], ["Cartoons"])
+        self.assertEqual([c["name"] for c in db.list_hidden_categories(self.conn)], ["Sports"])
+
+    def test_v3_database_upgrades(self):
+        p = Path(self.d.name) / "old.db"
+        old = sqlite3.connect(p)
+        old.executescript(db.SCHEMA.split("-- User-made channel groups")[0])
+        old.execute("INSERT INTO playlists (name, type, url) VALUES ('x','m3u','u')")
+        old.execute("PRAGMA user_version=3")
+        old.commit()
+        old.close()
+        conn = db.connect(p)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(channels)")}
+        self.assertTrue({"custom_name", "orig_name"} <= cols)
+        self.assertEqual(db.list_groups(conn), [])
+        conn.close()

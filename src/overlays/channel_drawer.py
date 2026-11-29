@@ -37,6 +37,7 @@ PAGE = 8                 # rows moved by CH_UP / CH_DOWN inside a list
 CATEGORY_DEBOUNCE_MS = 140
 FAVORITES = "__favorites__"
 ALL = "__all__"
+GROUP_PREFIX = "g:"        # custom group keys: "g:<custom_groups.id>"
 
 NAV_ITEMS = (
     ("search", "Search", "system-search-symbolic"),
@@ -111,6 +112,8 @@ def channels_for(conn, key) -> list:
         return [c for c in db.list_favorites(conn) if c["stream_type"] == "live"]
     if key == ALL or key is None:
         return db.list_live_channels(conn)
+    if isinstance(key, str) and key.startswith(GROUP_PREFIX):
+        return db.group_channels(conn, int(key[len(GROUP_PREFIX):]))
     return db.list_channels(conn, key)
 
 
@@ -199,6 +202,8 @@ def live_category_items(conn) -> list[CategoryItem]:
     favs = sum(1 for c in db.list_favorites(conn) if c["stream_type"] == "live")
     items = [CategoryItem(FAVORITES, "★ Favorites", None, favs),
              CategoryItem(ALL, "All Channels", None, sum(counts.values()))]
+    for g in db.list_groups(conn):
+        items.append(CategoryItem(f"{GROUP_PREFIX}{g['id']}", g["name"], "My group", g["count"]))
     for pl in playlists:
         for cat in db.list_categories(conn, pl["id"], "live"):
             items.append(CategoryItem(cat["id"], cat["name"], pl["name"] if multi else None,
@@ -308,7 +313,7 @@ class ChannelDrawer(Gtk.Revealer):
     """
 
     def __init__(self, conn, logos: LogoCache, *, on_tune, on_menu, on_nav, get_playing,
-                 is_blocked, on_closed, on_media=None):
+                 is_blocked, on_closed, on_media=None, on_cat_menu=None):
         super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_RIGHT,
                          transition_duration=200, halign=Gtk.Align.START, valign=Gtk.Align.FILL,
                          reveal_child=False)
@@ -316,6 +321,7 @@ class ChannelDrawer(Gtk.Revealer):
         self.logos = logos
         self._on_tune, self._on_menu, self._on_nav = on_tune, on_menu, on_nav
         self._on_media = on_media     # (row) -> open a movie / series found by search
+        self._on_cat_menu = on_cat_menu   # (key, title) -> group options (hold OK on a category)
         self._get_playing, self._is_blocked, self._on_closed = get_playing, is_blocked, on_closed
 
         self.zone = "chans"           # rail | cats | chans | osk | entry
@@ -669,7 +675,7 @@ class ChannelDrawer(Gtk.Revealer):
     def _update_hints(self):
         hints = {
             "chans": "▲▼ Browse   OK Watch   Hold OK Options   ◀ Categories   BACK Close",
-            "cats": "▲▼ Category   ▶ Channels   ◀ Menu   BACK Close",
+            "cats": "▲▼ Category   ▶ Channels   Hold OK Edit group   ◀ Menu   BACK Close",
             "rail": "▲▼ Select   OK Open   ▶ Back",
             "osk": "OK Type   ▼ Results   BACK Exit search",
             "entry": "▼ Keyboard   OK Results   BACK Exit search",
@@ -729,6 +735,11 @@ class ChannelDrawer(Gtk.Revealer):
                 self.cat_sel.set_selected(pos)
                 self.restore_focus()
                 self._schedule_category(self.cat_store.get_item(pos).key)
+        elif a is Action.OK_LONG and self._on_cat_menu is not None and n:
+            item = self.cat_store.get_item(self._cat_pos())
+            if item.key not in (FAVORITES, ALL):
+                self._on_cat_menu(item.key, item.title)
+            return True
         elif a in (Action.DPAD_RIGHT, Action.OK_SHORT, Action.OK_LONG):
             self._flush_category()
             if self.chan_store.get_n_items():
