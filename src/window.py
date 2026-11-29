@@ -129,6 +129,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self.add_css_class("xlab")
         self.set_default_size(1280, 720)
         self.conn = conn
+        self.db_path = conn.execute("PRAGMA database_list").fetchone()[2] or None
         self.logos = LogoCache()
 
         self.zap_list: list = []         # channels we zap through (the category tuned from)
@@ -742,7 +743,9 @@ class XlabWindow(Adw.ApplicationWindow):
         self.splash.set_can_target(False)
         overlay.add_overlay(self.splash)
 
+        self._play_token = None
         self.multiview = Multiview(self.logos, make_player=self._make_tile_player, on_pick=self._mv_pick,
+                                   resolve=self.resolve_async,
                                    on_exit=self.close_multiview, on_tile_menu=self._mv_tile_menu,
                                    get_volume=lambda: 0 if self.player._prop("mute")
                                    else (self.player._prop("volume") or 100),
@@ -893,9 +896,40 @@ class XlabWindow(Adw.ApplicationWindow):
         else:
             self.banner.show(self.current, self.current_number, timeout)
 
+    def resolve_async(self, url: str, on_url, on_error=None):
+        """Stalker channels get a fresh link from the portal (network) before playing."""
+        if not url.startswith(parsers.STALKER_SCHEME):
+            on_url(url)
+            return
+
+        def work():
+            conn = db.connect(self.db_path)
+            try:
+                real = parsers.resolve_url(conn, url)
+                GLib.idle_add(lambda: on_url(real) and False)
+            except Exception as e:  # portal down, MAC refused…
+                log.warning("stalker link failed: %s", e)
+                GLib.idle_add(lambda e=e: (on_error or (lambda m: self.toast(m, 4)))(f"Portal: {e}") and False)
+            finally:
+                conn.close()
+        threading.Thread(target=work, name="stalker-link", daemon=True).start()
+
     def _play(self, url: str, start: float | None = None):
         self._play_failed = False
         self.splash.set_visible(False)
+        if url.startswith(parsers.STALKER_SCHEME):
+            token = self._play_token = object()
+
+            def go(real):
+                if self._play_token is token:       # not zapped away meanwhile
+                    self.player.play(real, start)
+
+            def fail(msg):
+                if self._play_token is token:
+                    self._on_playback_error(self.player, msg)
+            self.resolve_async(url, go, fail)
+            return
+        self._play_token = None
         self.player.play(url, start)
 
     def _tune_from_guide(self, channel, number, key, rows):
@@ -1558,10 +1592,15 @@ class XlabWindow(Adw.ApplicationWindow):
 
         def work():
             # Own connection: sqlite connections aren't safe to share across threads mid-transaction.
-            conn = db.connect()
+            conn = db.connect(win.db_path)
             try:
                 pl = db.get_playlist(conn, playlist_id)
-                if pl["type"] == "xtream":
+                if pl["type"] == "stalker":
+                    parsers._stalker_clients.pop(playlist_id, None)   # fresh login after edits
+                    n = parsers.import_stalker(conn, playlist_id,
+                                               parsers.StalkerClient(pl["url"], pl["username"] or ""))
+                    msg = f'{pl["name"]}: {n} channels'
+                elif pl["type"] == "xtream":
                     client = parsers.XtreamClient(pl["url"], pl["username"], pl["password"])
                     counts = parsers.import_xtream(conn, playlist_id, client)
                     msg = f'{pl["name"]}: {counts.get("live", 0)} channels'
@@ -1992,6 +2031,9 @@ class HiddenItemsDialog(Adw.PreferencesDialog):
 EPG_OFFSET_CHOICES = tuple((m, "No offset" if m == 0 else f"{m / 60:+g} h") for m in range(-720, 721, 30))
 
 
+PLAYLIST_TYPES = ("xtream", "m3u", "stalker")
+
+
 class PlaylistManager(Adw.PreferencesDialog):
     def __init__(self, win: XlabWindow):
         super().__init__(title="Playlist Manager")
@@ -2009,7 +2051,8 @@ class PlaylistManager(Adw.PreferencesDialog):
                                    description="Xtream Codes login or an M3U/M3U8 URL or file path")
         self.form_group = add
         page.add(add)
-        self.type_row = Adw.ComboRow(title="Type", model=Gtk.StringList.new(["Xtream Codes", "M3U"]))
+        self.type_row = Adw.ComboRow(title="Type", model=Gtk.StringList.new(
+            ["Xtream Codes", "M3U", "Stalker portal (MAC)"]))
         self.type_row.connect("notify::selected", lambda *_: self._sync_type())
         self.name_row = Adw.EntryRow(title="Name")
         self.url_row = Adw.EntryRow(title="Server URL")
@@ -2039,11 +2082,16 @@ class PlaylistManager(Adw.PreferencesDialog):
         self._sync_type()
         self._refresh()
 
+    def _type(self) -> str:
+        return PLAYLIST_TYPES[min(self.type_row.get_selected(), len(PLAYLIST_TYPES) - 1)]
+
     def _sync_type(self):
-        xtream = self.type_row.get_selected() == 0
-        self.url_row.set_title("Server URL" if xtream else "Playlist URL or path")
-        self.user_row.set_visible(xtream)
-        self.pass_row.set_visible(xtream)
+        t = self._type()
+        self.url_row.set_title({"xtream": "Server URL", "m3u": "Playlist URL or path",
+                                "stalker": "Portal URL (e.g. http://host:8080/c/)"}[t])
+        self.user_row.set_title("MAC address (00:1A:79:…)" if t == "stalker" else "Username")
+        self.user_row.set_visible(t in ("xtream", "stalker"))
+        self.pass_row.set_visible(t == "xtream")
 
     def _refresh(self):
         for r in self._rows:
@@ -2077,7 +2125,7 @@ class PlaylistManager(Adw.PreferencesDialog):
 
     def _begin_edit(self, pl):
         self._editing = pl["id"]
-        self.type_row.set_selected(0 if pl["type"] == "xtream" else 1)
+        self.type_row.set_selected(PLAYLIST_TYPES.index(pl["type"]) if pl["type"] in PLAYLIST_TYPES else 1)
         self.name_row.set_text(pl["name"] or "")
         self.url_row.set_text(pl["url"] or "")
         self.user_row.set_text(pl["username"] or "")
@@ -2101,7 +2149,8 @@ class PlaylistManager(Adw.PreferencesDialog):
         self.cancel_btn.set_visible(False)
 
     def _on_add(self, _btn):
-        xtream = self.type_row.get_selected() == 0
+        t = self._type()
+        xtream = t == "xtream"
         name = self.name_row.get_text().strip()
         url = self.url_row.get_text().strip()
         user, pw = self.user_row.get_text().strip(), self.pass_row.get_text()
@@ -2109,8 +2158,13 @@ class PlaylistManager(Adw.PreferencesDialog):
         if not url or (xtream and not (user and pw)):
             self.add_toast(Adw.Toast(title="URL" + (", username and password" if xtream else "") + " required"))
             return
-        args = (name or url, "xtream" if xtream else "m3u", url,
-                user if xtream else None, pw if xtream else None, epg,
+        if t == "stalker":
+            mac = parsers.normalize_mac(user)
+            if not mac:
+                self.add_toast(Adw.Toast(title="MAC address looks like 00:1A:79:12:34:56"))
+                return
+            user, pw = mac, None
+        args = (name or url, t, url, user if t != "m3u" else None, pw if xtream else None, epg,
                 self._offsets[self.offset_row.get_selected()])
         if self._editing is not None:
             pid = self._editing

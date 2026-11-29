@@ -218,6 +218,186 @@ class XtreamClient:
         return f"{self.base}/xmltv.php?{q}"
 
 
+# --------------------------------------------------------------------------- #
+# Stalker / Ministra portals (MAG set-top-box API)
+# --------------------------------------------------------------------------- #
+
+STALKER_UA = ("Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) "
+              "MAG200 stbapp ver: 2 rev: 250 Safari/533.3")
+STALKER_SCHEME = "stalker://"
+_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
+
+
+class StalkerError(RuntimeError):
+    pass
+
+
+def normalize_mac(mac: str) -> str | None:
+    mac = (mac or "").strip()
+    if not _MAC_RE.match(mac):
+        return None
+    return mac.replace("-", ":").upper()
+
+
+class StalkerClient:
+    """Talks to ``…/portal.php`` or ``…/stalker_portal/server/load.php`` as a MAG box.
+
+    The token from ``handshake`` is kept and renewed when the portal rejects it.
+    """
+
+    def __init__(self, portal: str, mac: str, timeout: float = HTTP_TIMEOUT):
+        portal = portal.strip()
+        if not re.match(r"^https?://", portal, re.I):
+            portal = "http://" + portal
+        parts = urllib.parse.urlsplit(portal)
+        self.root = f"{parts.scheme}://{parts.netloc}"
+        path = parts.path.rstrip("/")
+        if path.endswith(".php"):
+            self.endpoints = [self.root + path]
+        elif "stalker_portal" in path:
+            self.endpoints = [self.root + "/stalker_portal/server/load.php"]
+        else:
+            # "http://host/c/" style: try the short API first, then the classic one.
+            base = self.root + (path[:-2] if path.endswith("/c") else path)
+            self.endpoints = [base + "/portal.php", self.root + "/stalker_portal/server/load.php"]
+        self.mac = normalize_mac(mac) or mac.strip().upper()
+        self.timeout = timeout
+        self.token: str | None = None
+        self.endpoint: str | None = None
+
+    def _headers(self) -> dict:
+        h = {"User-Agent": STALKER_UA, "X-User-Agent": "Model: MAG250; Link: WiFi",
+             "Accept": "*/*", "Referer": self.root + "/c/",
+             "Cookie": f"mac={urllib.parse.quote(self.mac)}; stb_lang=en; timezone=UTC"}
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        return h
+
+    def _get(self, endpoint: str, params: dict) -> Any:
+        q = dict(params, JsHttpRequest="1-xml")
+        req = urllib.request.Request(f"{endpoint}?{urllib.parse.urlencode(q)}", headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            raise PlaylistHTTPError(e.code, endpoint) from e
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            if "Authorization failed" in text:
+                raise StalkerError("Portal refused this MAC address") from e
+            raise StalkerError("Portal sent an unexpected reply") from e
+        return data.get("js") if isinstance(data, dict) else data
+
+    def handshake(self) -> None:
+        last: Exception | None = None
+        for ep in ([self.endpoint] if self.endpoint else self.endpoints):
+            try:
+                self.token = None
+                js = self._get(ep, {"type": "stb", "action": "handshake", "token": ""})
+            except (PlaylistHTTPError, StalkerError, OSError) as e:
+                last = e
+                continue
+            if isinstance(js, dict) and js.get("token"):
+                self.endpoint, self.token = ep, js["token"]
+                # Some portals only hand out channels once the box profile was requested.
+                prof = self._get(ep, {"type": "stb", "action": "get_profile", "hd": "1", "sn": "",
+                                      "stb_type": "MAG250", "num_banks": "2", "ver": ""})
+                if isinstance(prof, dict) and str(prof.get("status", "0")) not in ("0", "", "None") \
+                        and not prof.get("id"):
+                    raise StalkerError(prof.get("msg") or "Portal refused this MAC address")
+                return
+        raise StalkerError(f"No Stalker portal answered at {self.root}" + (f" ({last})" if last else ""))
+
+    def call(self, type_: str, action: str, **params) -> Any:
+        if not self.token:
+            self.handshake()
+        try:
+            return self._get(self.endpoint, {"type": type_, "action": action, **params})
+        except (PlaylistHTTPError, StalkerError):
+            self.handshake()            # token expired: one retry with a fresh one
+            return self._get(self.endpoint, {"type": type_, "action": action, **params})
+
+    def get_genres(self) -> list[dict]:
+        js = self.call("itv", "get_genres")
+        return js if isinstance(js, list) else []
+
+    def get_channels(self) -> list[dict]:
+        js = self.call("itv", "get_all_channels")
+        if isinstance(js, dict):
+            js = js.get("data")
+        return js if isinstance(js, list) else []
+
+    def create_link(self, cmd: str) -> str:
+        js = self.call("itv", "create_link", cmd=cmd, series="", forced_storage="undefined",
+                       disable_ad="0", download="0")
+        link = (js.get("cmd") if isinstance(js, dict) else None) or cmd
+        link = link.strip()
+        if link.lower().startswith(("ffmpeg ", "auto ")):
+            link = link.split(" ", 1)[1].strip()
+        if not re.match(r"^[a-z]+://", link, re.I):
+            raise StalkerError("Portal didn't return a playable link")
+        return link
+
+
+def stalker_ref(playlist_id: int, cmd: str) -> str:
+    """What a Stalker channel stores as its stream URL; :func:`resolve_url` turns it
+    into a real (short-lived) link when it is played."""
+    return f"{STALKER_SCHEME}{playlist_id}/{urllib.parse.quote(cmd, safe='')}"
+
+
+_stalker_clients: dict[int, StalkerClient] = {}
+
+
+def resolve_url(conn, url: str) -> str:
+    """Playable URL for a stored stream URL (Stalker references are resolved; others pass)."""
+    if not url or not url.startswith(STALKER_SCHEME):
+        return url
+    pid_s, _, cmd_q = url[len(STALKER_SCHEME):].partition("/")
+    pid = int(pid_s)
+    pl = db.get_playlist(conn, pid)
+    if pl is None:
+        raise StalkerError("Playlist no longer exists")
+    client = _stalker_clients.get(pid)
+    if client is None or client.mac != (normalize_mac(pl["username"] or "") or pl["username"]):
+        client = _stalker_clients[pid] = StalkerClient(pl["url"], pl["username"] or "")
+    return client.create_link(urllib.parse.unquote(cmd_q))
+
+
+def import_stalker(conn, playlist_id: int, client: StalkerClient) -> int:
+    """Import a portal's live channels (genres become categories)."""
+    genres = client.get_genres()
+    chans = client.get_channels()
+    names = {str(g.get("id")): g.get("title") or g.get("alias") or "Unnamed" for g in genres
+             if str(g.get("id")) not in ("*", "")}
+    used = [str(c.get("tv_genre_id") or "") for c in chans]
+    order = [gid for gid in names if gid in used]
+    if "" in used or any(u not in names for u in used):
+        order.append("other")
+        names["other"] = "Other"
+    with db.transaction(conn):
+        cat_map = db.sync_categories(conn, playlist_id, "live", [(gid, names[gid]) for gid in order])
+        n = db.sync_channels(conn, playlist_id, "live", [
+            {
+                "external_id": str(c.get("id")),
+                "category_id": cat_map[str(c.get("tv_genre_id") or "") if str(c.get("tv_genre_id") or "")
+                                       in cat_map else "other"],
+                "name": c.get("name") or f'Channel {c.get("number", "")}',
+                "stream_url": stalker_ref(playlist_id, c.get("cmd") or ""),
+                "logo_url": (c.get("logo") or None) if str(c.get("logo") or "").startswith("http") else None,
+                "epg_channel_id": c.get("xmltv_id") or None,
+                "catchup_days": 0,
+            }
+            for c in sorted(chans, key=lambda c: _int(c.get("number")) or 10 ** 6)
+            if c.get("cmd")
+        ])
+        db.touch_playlist(conn, playlist_id)
+    return n
+
+
 def client_for(playlist) -> XtreamClient | None:
     """An :class:`XtreamClient` for an Xtream playlist row (``None`` for M3U)."""
     if playlist is None or playlist["type"] != "xtream":

@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 -- Small key/value store for UI state (last channel, volume, ...). Added in v2;
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS playlists (
     id            INTEGER PRIMARY KEY,
     name          TEXT NOT NULL,
-    type          TEXT NOT NULL CHECK (type IN ('xtream', 'm3u')),
+    type          TEXT NOT NULL CHECK (type IN ('xtream', 'm3u', 'stalker')),
     url           TEXT NOT NULL,
     username      TEXT,
     password      TEXT,
@@ -234,7 +234,35 @@ def init_schema(conn: sqlite3.Connection) -> None:
         for col in cols:
             if col.split()[0] not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+    _allow_stalker(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def _allow_stalker(conn) -> None:
+    """v8: widen playlists.type's CHECK to 'stalker'. SQLite can't alter a CHECK, so the
+    table is rebuilt (foreign keys off, so categories/channels aren't cascaded away)."""
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='playlists'").fetchone()[0]
+    if "'stalker'" in sql:
+        return
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(playlists)")]
+    new_sql = sql.replace("'xtream', 'm3u')", "'xtream', 'm3u', 'stalker')").replace(
+        "CREATE TABLE playlists", "CREATE TABLE playlists_v8", 1)
+    if new_sql == sql or "'stalker'" not in new_sql:
+        return
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN")
+        conn.execute(new_sql)
+        names = ", ".join(cols)
+        conn.execute(f"INSERT INTO playlists_v8 ({names}) SELECT {names} FROM playlists")
+        conn.execute("DROP TABLE playlists")
+        conn.execute("ALTER TABLE playlists_v8 RENAME TO playlists")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 class transaction:

@@ -824,3 +824,106 @@ class ParentalProfilesBackupTest(unittest.TestCase):
         self.assertEqual([p["name"] for p in db.list_playlists(self.conn)], ["P"])
         self.assertTrue(Path(str(self.path) + ".before-restore").exists())
         self.assertFalse(Path(str(self.path) + ".restore").exists())
+
+
+class FakePortal(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        if u.path != "/stalker_portal/server/load.php":
+            self.send_error(404)
+            return
+        if "mac=00%3A1A%3A79%3A12%3A34%3A56" not in (self.headers.get("Cookie") or ""):
+            self._send("Authorization failed.", raw=True)
+            return
+        action = q.get("action")
+        if action == "handshake":
+            return self._send({"js": {"token": "TOKEN1"}})
+        if self.headers.get("Authorization") != "Bearer TOKEN1":
+            return self._send("Authorization failed.", raw=True)
+        if action == "get_profile":
+            return self._send({"js": {"id": "7", "status": 0}})
+        if action == "get_genres":
+            return self._send({"js": [{"id": "*", "title": "All"}, {"id": "10", "title": "News"},
+                                      {"id": "20", "title": "Sports"}]})
+        if action == "get_all_channels":
+            return self._send({"js": {"data": [
+                {"id": "2", "name": "ESPN", "number": "2", "cmd": "ffmpeg http://localhost/ch/2",
+                 "tv_genre_id": "20", "xmltv_id": "espn.us", "logo": "http://l/espn.png"},
+                {"id": "1", "name": "CNN", "number": "1", "cmd": "ffmpeg http://localhost/ch/1",
+                 "tv_genre_id": "10", "logo": "/stalker_portal/misc/logos/1.png"},
+                {"id": "3", "name": "Misc", "number": "3", "cmd": "ffmpeg http://localhost/ch/3",
+                 "tv_genre_id": "99"}]}})
+        if action == "create_link":
+            cid = q["cmd"].rsplit("/", 1)[-1]
+            return self._send({"js": {"cmd": f"ffmpeg http://cdn.example/live/{cid}.ts?token=abc"}})
+        self._send({"js": None})
+
+    def _send(self, body, raw=False):
+        data = (body if raw else json.dumps(body)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/javascript")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class StalkerTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.conn = db.connect(Path(self.d.name) / "t.db")
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), FakePortal)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.portal = f"http://127.0.0.1:{self.srv.server_address[1]}/c/"
+        parsers._stalker_clients.clear()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.conn.close()
+        self.d.cleanup()
+
+    def test_mac(self):
+        self.assertEqual(parsers.normalize_mac("00-1a-79-12-34-56"), "00:1A:79:12:34:56")
+        self.assertIsNone(parsers.normalize_mac("001a79123456x"))
+
+    def test_import_and_resolve(self):
+        pid = db.add_playlist(self.conn, "Portal", "stalker", self.portal, "00:1A:79:12:34:56")
+        client = parsers.StalkerClient(self.portal, "00:1a:79:12:34:56")
+        self.assertEqual(parsers.import_stalker(self.conn, pid, client), 3)
+        self.assertTrue(client.endpoint.endswith("/stalker_portal/server/load.php"))   # fell back
+        cats = [c["name"] for c in db.list_categories(self.conn, pid, "live")]
+        self.assertEqual(cats, ["News", "Sports", "Other"])
+        chans = db.list_live_channels(self.conn)
+        self.assertEqual([c["name"] for c in chans], ["CNN", "ESPN", "Misc"])
+        espn = chans[1]
+        self.assertTrue(espn["stream_url"].startswith(parsers.STALKER_SCHEME))
+        self.assertEqual((espn["epg_channel_id"], espn["logo_url"]), ("espn.us", "http://l/espn.png"))
+        self.assertIsNone(chans[0]["logo_url"])
+        self.assertEqual(parsers.resolve_url(self.conn, espn["stream_url"]),
+                         "http://cdn.example/live/2.ts?token=abc")
+        self.assertEqual(parsers.resolve_url(self.conn, "http://plain/x.ts"), "http://plain/x.ts")
+
+    def test_wrong_mac(self):
+        with self.assertRaises(parsers.StalkerError):
+            parsers.StalkerClient(self.portal, "00:1A:79:00:00:00").handshake()
+
+    def test_v7_database_gets_stalker_type(self):
+        p = Path(self.d.name) / "v7.db"
+        old = sqlite3.connect(p)
+        old.executescript(db.SCHEMA.replace("'xtream', 'm3u', 'stalker'", "'xtream', 'm3u'"))
+        old.execute("PRAGMA user_version=7")
+        old.execute("INSERT INTO playlists (name, type, url) VALUES ('M', 'm3u', 'u')")
+        old.execute("INSERT INTO categories (playlist_id, external_id, name, type) VALUES (1, 'n', 'News', 'live')")
+        old.execute("INSERT INTO channels (playlist_id, category_id, external_id, name) VALUES (1, 1, 'x', 'CNN')")
+        old.commit()
+        old.close()
+        conn = db.connect(p)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0], 1)   # not cascaded away
+        db.add_playlist(conn, "S", "stalker", "http://p/c/", "00:1A:79:12:34:56")
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        conn.execute("DELETE FROM playlists WHERE name='M'")
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0], 0)   # FK still works
+        conn.close()

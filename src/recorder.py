@@ -121,7 +121,13 @@ class Recorder:
             return
         path = str(folder / file_name(r["channel_name"], r["title"], max(r["start_ts"], int(time.time()))))
         try:
-            proc = subprocess.Popen(ffmpeg_cmd(ch["stream_url"], path), stdin=subprocess.DEVNULL,
+            url = parsers.resolve_url(self.conn, ch["stream_url"])   # Stalker: fresh portal link
+        except Exception as e:  # portal unreachable / refused
+            db.set_recording_status(self.conn, r["id"], "failed", error=f"Portal: {e}")
+            self._notify(f'Recording failed: {r["title"]}')
+            return
+        try:
+            proc = subprocess.Popen(ffmpeg_cmd(url, path), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                     start_new_session=True)
         except OSError as e:

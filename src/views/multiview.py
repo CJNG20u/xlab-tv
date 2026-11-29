@@ -78,11 +78,13 @@ class Multiview(Gtk.Revealer):
 
     def __init__(self, logos: LogoCache, *, make_player: Callable, on_pick: Callable[[int], None],
                  on_exit: Callable, on_tile_menu: Callable, get_volume: Callable[[], float],
-                 toast: Callable[[str], None]):
+                 toast: Callable[[str], None], resolve: Callable | None = None):
         super().__init__(transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=150,
                          halign=Gtk.Align.FILL, valign=Gtk.Align.FILL, reveal_child=False)
         self._make_player, self._on_pick, self._on_exit = make_player, on_pick, on_exit
         self._on_tile_menu, self._get_volume, self._toast = on_tile_menu, get_volume, toast
+        # (stored url, on_url) — turns Stalker references into real links
+        self._resolve = resolve or (lambda url, cb, *_: cb(url))
         self._open = False
         self.focus = 0
         root = Gtk.Overlay()
@@ -152,7 +154,12 @@ class Multiview(Gtk.Revealer):
                 f'{t.channel["name"] if t.channel else "Tile"}: {msg}'))
             t.frame.set_child(t.player)
         t.channel, t.rows = channel, rows
-        t.player.play(channel["stream_url"])
+        want = channel["id"]
+
+        def go(url, t=t):
+            if t.player is not None and t.channel is not None and t.channel["id"] == want:
+                t.player.play(url)
+        self._resolve(channel["stream_url"], go, self._toast)
         t.name.set_label(channel["name"])
         t.logos.set_picture(t.logo, channel["logo_url"])
         t.label_box.set_visible(True)
