@@ -1,0 +1,297 @@
+"""libmpv video player embedded in a ``Gtk.GLArea`` via mpv's render API.
+
+mpv never opens its own window (``vo=libmpv``); instead GTK hands us a GL
+framebuffer on every ``render`` signal and mpv draws the frame into it. That
+keeps the video a normal widget we can overlay OSD/browser panels on top of.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import logging
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, GObject, Gtk  # noqa: E402
+
+import mpv  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6
+
+
+# --------------------------------------------------------------------------- #
+# GL symbol lookup: GTK4 uses EGL on Wayland (and on X11 by default); fall back
+# to GLX for older X11 setups.
+# --------------------------------------------------------------------------- #
+
+def _load_proc_address():
+    for name, fn_name in (("EGL", "eglGetProcAddress"), ("GL", "glXGetProcAddress")):
+        path = ctypes.util.find_library(name)
+        if not path:
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            fn = getattr(lib, fn_name)
+        except (OSError, AttributeError):
+            continue
+        fn.restype = ctypes.c_void_p
+        fn.argtypes = [ctypes.c_char_p]
+        log.debug("GL proc address via %s (%s)", fn_name, path)
+        return fn
+    raise RuntimeError("Neither libEGL nor libGL found — cannot embed mpv")
+
+
+_get_proc = _load_proc_address()
+
+
+def _mpv_get_proc_address(_ctx, name):
+    return _get_proc(name) or 0
+
+
+_glGetIntegerv = ctypes.CFUNCTYPE(None, ctypes.c_uint, ctypes.POINTER(ctypes.c_int))(
+    _get_proc(b"glGetIntegerv"))
+
+
+class Player(Gtk.GLArea):
+    """Video widget. Signals: ``playback-started``, ``playback-error(str)``, ``eof``."""
+
+    __gsignals__ = {
+        "playback-started": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "playback-error": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        "eof": (GObject.SignalFlags.RUN_FIRST, None, ()),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.set_auto_render(False)  # we redraw only when mpv says a frame is ready
+        self.set_has_depth_buffer(False)
+        self.set_has_stencil_buffer(False)
+        self.set_can_focus(False)  # D-pad focus belongs to the UI overlays
+
+        self.mpv = mpv.MPV(
+            vo="libmpv",
+            hwdec="auto-safe",
+            keep_open="yes",
+            user_agent="Lavf/60.16.100",
+            # IPTV-friendly defaults
+            cache="yes",
+            demuxer_max_bytes="64MiB",
+            network_timeout=15,
+            stream_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            osc="no",
+            input_default_bindings="no",
+            input_vo_keyboard="no",
+            ytdl="no",
+            log_handler=self._on_mpv_log,
+            loglevel="warn",
+        )
+        self._ctx: mpv.MpvRenderContext | None = None
+        self._proc_fn = mpv.MpvGlGetProcAddressFn(_mpv_get_proc_address)
+        self.current_url: str | None = None
+
+        self.mpv.observe_property("idle-active", self._on_idle)
+        # keep_open=yes parks on the last frame instead of ending the file, so the end of
+        # a movie shows up as eof-reached rather than an end-file(EOF) event.
+        self.mpv.observe_property("eof-reached", self._on_eof_reached)
+        self.mpv.event_callback("file-loaded")(lambda _e: GLib.idle_add(self._emit, "playback-started"))
+        self.mpv.event_callback("end-file")(self._on_end_file)
+
+        self.connect("realize", self._on_realize)
+        self.connect("unrealize", self._on_unrealize)
+        self.connect("render", self._on_render)
+
+    # -- GL plumbing -------------------------------------------------------- #
+
+    def _on_realize(self, _area):
+        self.make_current()
+        if self.get_error():
+            log.error("GLArea error: %s", self.get_error().message)
+            return
+        self._ctx = mpv.MpvRenderContext(
+            self.mpv, "opengl",
+            opengl_init_params={"get_proc_address": self._proc_fn},
+        )
+        # Called from an mpv thread: hop to the GTK main loop before touching GL.
+        self._ctx.update_cb = lambda: GLib.idle_add(self._queue_frame)
+        log.info("libmpv render context ready (GL %s)", ".".join(map(str, self.get_context().get_version())))
+
+    def _queue_frame(self):
+        self.queue_render()
+        return GLib.SOURCE_REMOVE
+
+    def _on_unrealize(self, _area):
+        if self._ctx is not None:
+            self.make_current()
+            self._ctx.free()
+            self._ctx = None
+
+    def _on_render(self, _area, _gl_ctx):
+        if self._ctx is None:
+            return False
+        fbo = ctypes.c_int(0)
+        _glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, ctypes.byref(fbo))
+        scale = self.get_scale_factor()
+        w, h = self.get_width() * scale, self.get_height() * scale
+        self._ctx.render(flip_y=True, opengl_fbo={"w": w, "h": h, "fbo": fbo.value})
+        return True
+
+    # -- mpv callbacks (mpv threads) --------------------------------------- #
+
+    def _emit(self, name, *args):
+        self.emit(name, *args)
+        return GLib.SOURCE_REMOVE
+
+    def _on_end_file(self, event):
+        data = event.data
+        reason = getattr(data, "reason", None)
+        err = getattr(data, "error", 0)
+        if reason == mpv.MpvEventEndFile.ERROR or (err and err < 0):
+            msg = mpv._mpv_error_string(err).decode("utf-8", "replace") if err else "playback failed"
+            GLib.idle_add(self._emit, "playback-error", msg)
+        elif reason == mpv.MpvEventEndFile.EOF:
+            GLib.idle_add(self._emit, "eof")
+
+    def _on_eof_reached(self, _name, value):
+        if value:
+            GLib.idle_add(self._emit, "eof")
+
+    def _on_idle(self, _name, idle):
+        if idle:
+            GLib.idle_add(self._queue_frame)  # clear last frame
+
+    @staticmethod
+    def _on_mpv_log(level, prefix, text):
+        log.log(logging.ERROR if level in ("fatal", "error") else logging.WARNING,
+                "mpv[%s] %s", prefix, text.rstrip())
+
+    # -- public API ---------------------------------------------------------- #
+
+    def play(self, url: str, start: float | None = None) -> None:
+        """Play ``url``, optionally from ``start`` seconds (VOD resume)."""
+        log.info("play %s%s", url, f" @ {start:.0f}s" if start else "")
+        self.current_url = url
+        self.mpv.pause = False
+        if start:
+            self.mpv.loadfile(url, start=f"{start:.1f}")
+        else:
+            self.mpv.play(url)
+
+    # -- position (VOD / catch-up) ------------------------------------------- #
+
+    def _prop(self, name):
+        try:
+            return self.mpv._get_property(name)
+        except (mpv.ShutdownError, RuntimeError, AttributeError, TypeError):
+            return None
+
+    def time_pos(self) -> float | None:
+        return self._prop("time-pos")
+
+    def duration(self) -> float | None:
+        return self._prop("duration")
+
+    def is_paused(self) -> bool:
+        return bool(self._prop("pause"))
+
+    def seek(self, seconds: float) -> None:
+        try:
+            self.mpv.seek(seconds, reference="relative", precision="keyframes")
+        except (SystemError, RuntimeError) as e:   # not seekable / nothing loaded
+            log.debug("seek failed: %s", e)
+
+    # -- Picture-in-Picture --------------------------------------------------- #
+
+    def set_pip(self, rect: tuple[int, int, int, int] | None) -> None:
+        """Shrink into ``(width, height, margin_top, margin_end)`` at the top right, or fill (``None``).
+
+        The widget is only re-allocated — never re-parented or unrealized — so
+        mpv's render context and the running stream are untouched.
+        """
+        if rect is None:
+            self.set_halign(Gtk.Align.FILL)
+            self.set_valign(Gtk.Align.FILL)
+            self.set_size_request(-1, -1)
+            self.set_margin_top(0)
+            self.set_margin_end(0)
+        else:
+            w, h, top, end = rect
+            self.set_halign(Gtk.Align.END)
+            self.set_valign(Gtk.Align.START)
+            self.set_size_request(w, h)
+            self.set_margin_top(top)
+            self.set_margin_end(end)
+
+    def stop(self) -> None:
+        self.current_url = None
+        self.mpv.command("stop")
+
+    def toggle_pause(self) -> bool:
+        """Returns the new paused state."""
+        self.mpv.cycle("pause")
+        return bool(self.mpv.pause)
+
+    def set_volume(self, val: float) -> float:
+        val = max(0.0, min(130.0, float(val)))
+        self.mpv.volume = val
+        return val
+
+    def change_volume(self, delta: float) -> float:
+        return self.set_volume((self.mpv.volume or 0) + delta)
+
+    def toggle_mute(self) -> bool:
+        self.mpv.cycle("mute")
+        return bool(self.mpv.mute)
+
+    def cycle_audio(self) -> str:
+        self.mpv.cycle("aid")
+        return self._track_label("audio", self.mpv.aid)
+
+    def cycle_subtitles(self) -> str:
+        self.mpv.cycle("sid")
+        return self._track_label("sub", self.mpv.sid)
+
+    def _track_label(self, kind: str, tid) -> str:
+        if tid in (False, None, "no"):
+            return "Off"
+        for t in self.mpv.track_list or []:
+            if t.get("type") == kind and t.get("id") == tid:
+                parts = [t.get("lang"), t.get("title"), t.get("codec")]
+                return " · ".join(str(p) for p in parts if p) or f"Track {tid}"
+        return f"Track {tid}"
+
+    def get_stream_info(self) -> dict:
+        """Snapshot of what is playing — safe to call any time (missing values are None)."""
+        prop = self._prop
+
+        vp = prop("video-params") or {}
+        ap = prop("audio-params") or {}
+        return {
+            "url": self.current_url,
+            "paused": prop("pause"),
+            "width": vp.get("w"),
+            "height": vp.get("h"),
+            "fps": prop("container-fps") or prop("estimated-vf-fps"),
+            "video_codec": prop("video-codec"),
+            "video_format": prop("video-format"),  # short codec name, e.g. "h264"
+            "hwdec": prop("hwdec-current"),
+            "audio_codec": prop("audio-codec-name"),
+            "audio_channels": ap.get("channel-count"),
+            "samplerate": ap.get("samplerate"),
+            "video_bitrate": prop("video-bitrate"),
+            "audio_bitrate": prop("audio-bitrate"),
+            "cache_seconds": prop("demuxer-cache-duration"),
+            "volume": prop("volume"),
+            "muted": prop("mute"),
+            "audio_track": self._track_label("audio", prop("aid")),
+            "subtitle_track": self._track_label("sub", prop("sid")),
+        }
+
+    def shutdown(self) -> None:
+        self._on_unrealize(self)
+        self.mpv.terminate()

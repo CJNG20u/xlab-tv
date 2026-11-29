@@ -1,0 +1,78 @@
+%global appid io.github.cjng20u.xlabtv
+%global pympv_ver 1.0.8
+
+Name:           xlab-tv
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Native Linux 10-foot TV IPTV player
+License:        Proprietary
+URL:            https://github.com/CJNG20u
+BuildArch:      noarch
+Source0:        %{name}-%{version}.tar.gz
+# python-mpv is not shipped as a matching Fedora package everywhere, so its
+# pure-Python wheel is bundled and installed into a private vendor dir.
+Source1:        python_mpv-%{pympv_ver}-py3-none-any.whl
+
+BuildRequires:  python3
+BuildRequires:  python3-pip
+BuildRequires:  desktop-file-utils
+
+Requires:       python3
+Requires:       python3-gobject
+Requires:       gtk4
+Requires:       libadwaita
+Requires:       mpv-libs
+Requires:       python3-requests
+Requires:       python3-lxml
+Requires:       python3-pip
+Requires:       libcec
+Requires:       hicolor-icon-theme
+
+%description
+xlab-tv is a GTK4/libadwaita IPTV player designed for the living room:
+fullscreen 10-foot UI, EPG grid, VOD browser, HDMI-CEC remote support,
+and libmpv playback embedded in the window.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+# Pure Python, nothing to build.
+
+%install
+install -d %{buildroot}%{_datadir}/%{name}
+cp -a src %{buildroot}%{_datadir}/%{name}/
+find %{buildroot}%{_datadir}/%{name} -name '__pycache__' -prune -exec rm -rf {} +
+
+python3 -m pip install --no-deps --no-index --no-compile --disable-pip-version-check \
+    --target %{buildroot}%{_datadir}/%{name}/vendor %{SOURCE1}
+rm -rf %{buildroot}%{_datadir}/%{name}/vendor/bin
+
+install -Dm0755 packaging/xlab-tv %{buildroot}%{_bindir}/xlab-tv
+install -Dm0644 packaging/%{appid}.desktop %{buildroot}%{_datadir}/applications/%{appid}.desktop
+install -Dm0644 packaging/%{appid}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
+
+%check
+desktop-file-validate %{buildroot}%{_datadir}/applications/%{appid}.desktop
+PYTHONPATH=%{buildroot}%{_datadir}/%{name}/vendor python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" \
+    %{buildroot}%{_datadir}/%{name}/vendor/mpv.py
+
+%post
+touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
+update-desktop-database -q %{_datadir}/applications &>/dev/null || :
+
+%postun
+touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
+update-desktop-database -q %{_datadir}/applications &>/dev/null || :
+
+%files
+%{_bindir}/xlab-tv
+%{_datadir}/%{name}/
+%{_datadir}/applications/%{appid}.desktop
+%{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
+
+%changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.0-1
+- Initial package

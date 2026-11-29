@@ -1,0 +1,5 @@
+#!/bin/sh
+# Launcher for xlab-tv (installed by the xlab-tv RPM).
+# The app is the package "src" under /usr/share/xlab-tv; python-mpv is vendored alongside it.
+export PYTHONPATH="/usr/share/xlab-tv:/usr/share/xlab-tv/vendor${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m src.main "$@"

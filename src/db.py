@@ -1,0 +1,541 @@
+"""SQLite data layer for xlab-tv.
+
+The database lives at ``$XDG_DATA_HOME/xlab-tv/xlabtv.db`` (by default
+``~/.local/share/xlab-tv/xlabtv.db``). It runs in WAL mode so the UI can read
+while a background refresh writes, and keeps FTS5 indexes over channel names
+and EPG programme titles/descriptions for instant search.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+
+SCHEMA_VERSION = 3
+
+SCHEMA = """
+-- Small key/value store for UI state (last channel, volume, ...). Added in v2;
+-- the whole script is idempotent so v1 databases just gain this table.
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id            INTEGER PRIMARY KEY,
+    name          TEXT NOT NULL,
+    type          TEXT NOT NULL CHECK (type IN ('xtream', 'm3u')),
+    url           TEXT NOT NULL,
+    username      TEXT,
+    password      TEXT,
+    epg_url       TEXT,
+    last_updated  INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS categories (
+    id           INTEGER PRIMARY KEY,
+    playlist_id  INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    external_id  TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    type         TEXT NOT NULL CHECK (type IN ('live', 'vod', 'series')),
+    position     INTEGER NOT NULL DEFAULT 0,
+    hidden       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (playlist_id, type, external_id)
+);
+
+-- Live channels, VOD items and series all live here; stream_type mirrors the
+-- category type so Xtream IDs (which overlap between live/vod/series) stay unique.
+CREATE TABLE IF NOT EXISTS channels (
+    id              INTEGER PRIMARY KEY,
+    playlist_id     INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    category_id     INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    external_id     TEXT NOT NULL,
+    stream_type     TEXT NOT NULL DEFAULT 'live' CHECK (stream_type IN ('live', 'vod', 'series')),
+    name            TEXT NOT NULL,
+    stream_url      TEXT,
+    logo_url        TEXT,
+    epg_channel_id  TEXT,
+    catchup_days    INTEGER NOT NULL DEFAULT 0,
+    is_favorite     INTEGER NOT NULL DEFAULT 0,
+    position        INTEGER NOT NULL DEFAULT 0,
+    hidden          INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (playlist_id, stream_type, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_channels_category ON channels (category_id, position);
+CREATE INDEX IF NOT EXISTS idx_channels_epg ON channels (epg_channel_id);
+CREATE INDEX IF NOT EXISTS idx_channels_favorite ON channels (is_favorite) WHERE is_favorite = 1;
+
+CREATE TABLE IF NOT EXISTS epg_programs (
+    id              INTEGER PRIMARY KEY,
+    channel_epg_id  TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    description     TEXT,
+    start_ts        INTEGER NOT NULL,
+    end_ts          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_epg_channel_time ON epg_programs (channel_epg_id, start_ts, end_ts);
+-- Lets a guide re-import upsert instead of duplicating programmes.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_epg_channel_start ON epg_programs (channel_epg_id, start_ts);
+CREATE INDEX IF NOT EXISTS idx_epg_end ON epg_programs (end_ts);
+
+-- Movie / episode resume points (v3). episode_id is '' for movies; for series it is
+-- the panel's episode id. Survives playlist refreshes because channel ids are upserted.
+CREATE TABLE IF NOT EXISTS watch_progress (
+    channel_id  INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    episode_id  TEXT NOT NULL DEFAULT '',
+    position    REAL NOT NULL DEFAULT 0,
+    duration    REAL NOT NULL DEFAULT 0,
+    watched     INTEGER NOT NULL DEFAULT 0,
+    title       TEXT,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, episode_id)
+);
+CREATE INDEX IF NOT EXISTS idx_progress_recent ON watch_progress (updated_at);
+
+-- FTS5 external-content indexes, kept in sync by triggers.
+CREATE VIRTUAL TABLE IF NOT EXISTS channels_fts USING fts5 (
+    name,
+    content='channels', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2', prefix='1 2 3'
+);
+CREATE TRIGGER IF NOT EXISTS channels_ai AFTER INSERT ON channels BEGIN
+    INSERT INTO channels_fts (rowid, name) VALUES (new.id, new.name);
+END;
+CREATE TRIGGER IF NOT EXISTS channels_ad AFTER DELETE ON channels BEGIN
+    INSERT INTO channels_fts (channels_fts, rowid, name) VALUES ('delete', old.id, old.name);
+END;
+CREATE TRIGGER IF NOT EXISTS channels_au AFTER UPDATE OF name ON channels BEGIN
+    INSERT INTO channels_fts (channels_fts, rowid, name) VALUES ('delete', old.id, old.name);
+    INSERT INTO channels_fts (rowid, name) VALUES (new.id, new.name);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS epg_fts USING fts5 (
+    title, description,
+    content='epg_programs', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2', prefix='2 3'
+);
+CREATE TRIGGER IF NOT EXISTS epg_ai AFTER INSERT ON epg_programs BEGIN
+    INSERT INTO epg_fts (rowid, title, description) VALUES (new.id, new.title, new.description);
+END;
+CREATE TRIGGER IF NOT EXISTS epg_ad AFTER DELETE ON epg_programs BEGIN
+    INSERT INTO epg_fts (epg_fts, rowid, title, description)
+        VALUES ('delete', old.id, old.title, old.description);
+END;
+CREATE TRIGGER IF NOT EXISTS epg_au AFTER UPDATE OF title, description ON epg_programs BEGIN
+    INSERT INTO epg_fts (epg_fts, rowid, title, description)
+        VALUES ('delete', old.id, old.title, old.description);
+    INSERT INTO epg_fts (rowid, title, description) VALUES (new.id, new.title, new.description);
+END;
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Connection
+# --------------------------------------------------------------------------- #
+
+def default_db_path() -> Path:
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(Path.home(), ".local", "share")
+    return Path(data_home) / "xlab-tv" / "xlabtv.db"
+
+
+def connect(path: str | os.PathLike | None = None) -> sqlite3.Connection:
+    """Open (and create/migrate) the database. ``path=None`` uses the default location."""
+    db_path = Path(path) if path is not None else default_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # isolation_level=None: we manage transactions explicitly with BEGIN/COMMIT.
+    conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA busy_timeout=5000")
+    init_schema(conn)
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    (version,) = conn.execute("PRAGMA user_version").fetchone()
+    if version >= SCHEMA_VERSION:
+        return
+    conn.executescript(SCHEMA)
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+class transaction:
+    """``with transaction(conn): ...`` — one BEGIN IMMEDIATE/COMMIT, rollback on error."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        self.conn.execute("BEGIN IMMEDIATE")
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
+
+
+# --------------------------------------------------------------------------- #
+# Settings (UI state)
+# --------------------------------------------------------------------------- #
+
+def get_setting(conn, key: str, default: str | None = None) -> str | None:
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(conn, key: str, value) -> None:
+    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                 "ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                 (key, None if value is None else str(value)))
+
+
+def get_channel(conn, channel_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
+
+
+# --------------------------------------------------------------------------- #
+# Playlists
+# --------------------------------------------------------------------------- #
+
+def add_playlist(conn, name: str, type: str, url: str, username: str | None = None,
+                 password: str | None = None, epg_url: str | None = None) -> int:
+    cur = conn.execute(
+        "INSERT INTO playlists (name, type, url, username, password, epg_url) VALUES (?,?,?,?,?,?)",
+        (name, type, url, username, password, epg_url),
+    )
+    return cur.lastrowid
+
+
+def get_playlist(conn, playlist_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM playlists WHERE id=?", (playlist_id,)).fetchone()
+
+
+def list_playlists(conn) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM playlists ORDER BY name").fetchall()
+
+
+def delete_playlist(conn, playlist_id: int) -> None:
+    conn.execute("DELETE FROM playlists WHERE id=?", (playlist_id,))
+
+
+def touch_playlist(conn, playlist_id: int, epg_url: str | None = None) -> None:
+    if epg_url:
+        conn.execute("UPDATE playlists SET last_updated=?, epg_url=COALESCE(epg_url, ?) WHERE id=?",
+                     (int(time.time()), epg_url, playlist_id))
+    else:
+        conn.execute("UPDATE playlists SET last_updated=? WHERE id=?", (int(time.time()), playlist_id))
+
+
+# --------------------------------------------------------------------------- #
+# Categories / channels sync (call inside a transaction)
+# --------------------------------------------------------------------------- #
+
+def sync_categories(conn, playlist_id: int, type: str,
+                    rows: Iterable[tuple[str, str]]) -> dict[str, int]:
+    """Upsert ``(external_id, name)`` rows in order; drop categories no longer present.
+
+    User-controlled ``hidden`` is preserved. Returns ``{external_id: category.id}``.
+    """
+    rows = list(rows)
+    conn.executemany(
+        """INSERT INTO categories (playlist_id, external_id, name, type, position)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT (playlist_id, type, external_id)
+           DO UPDATE SET name=excluded.name, position=excluded.position""",
+        [(playlist_id, ext, name, type, pos) for pos, (ext, name) in enumerate(rows)],
+    )
+    _delete_missing(conn, "categories", "type", playlist_id, type, [ext for ext, _ in rows])
+    return {
+        r["external_id"]: r["id"]
+        for r in conn.execute("SELECT id, external_id FROM categories WHERE playlist_id=? AND type=?",
+                              (playlist_id, type))
+    }
+
+
+CHANNEL_FIELDS = ("external_id", "category_id", "name", "stream_url", "logo_url",
+                  "epg_channel_id", "catchup_days")
+
+
+def sync_channels(conn, playlist_id: int, stream_type: str, rows: Iterable[dict]) -> int:
+    """Upsert channel dicts (keys: CHANNEL_FIELDS) in order; drop ones no longer present.
+
+    User-controlled ``is_favorite`` and ``hidden`` are preserved. Returns row count.
+    """
+    params = []
+    seen = []
+    for pos, r in enumerate(rows):
+        seen.append(r["external_id"])
+        row = {f: r.get(f) for f in CHANNEL_FIELDS}
+        row["catchup_days"] = row["catchup_days"] or 0
+        params.append((playlist_id, stream_type, pos, *row.values()))
+    conn.executemany(
+        f"""INSERT INTO channels (playlist_id, stream_type, position, {", ".join(CHANNEL_FIELDS)})
+            VALUES (?,?,?,{",".join("?" * len(CHANNEL_FIELDS))})
+            ON CONFLICT (playlist_id, stream_type, external_id) DO UPDATE SET
+                category_id=excluded.category_id, name=excluded.name,
+                stream_url=excluded.stream_url, logo_url=excluded.logo_url,
+                epg_channel_id=excluded.epg_channel_id, catchup_days=excluded.catchup_days,
+                position=excluded.position""",
+        params,
+    )
+    _delete_missing(conn, "channels", "stream_type", playlist_id, stream_type, seen)
+    return len(params)
+
+
+def _delete_missing(conn, table: str, type_col: str, playlist_id: int, type: str,
+                    keep: Sequence[str]) -> None:
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _keep (external_id TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM _keep")
+    conn.executemany("INSERT OR IGNORE INTO _keep VALUES (?)", ((k,) for k in keep))
+    conn.execute(
+        f"""DELETE FROM {table} WHERE playlist_id=? AND {type_col}=?
+            AND external_id NOT IN (SELECT external_id FROM _keep)""",
+        (playlist_id, type),
+    )
+    conn.execute("DELETE FROM _keep")
+
+
+# --------------------------------------------------------------------------- #
+# Browsing / user state
+# --------------------------------------------------------------------------- #
+
+def list_categories(conn, playlist_id: int, type: str = "live",
+                    include_hidden: bool = False) -> list[sqlite3.Row]:
+    sql = "SELECT * FROM categories WHERE playlist_id=? AND type=?"
+    if not include_hidden:
+        sql += " AND hidden=0"
+    return conn.execute(sql + " ORDER BY position", (playlist_id, type)).fetchall()
+
+
+def list_channels(conn, category_id: int, include_hidden: bool = False) -> list[sqlite3.Row]:
+    sql = "SELECT * FROM channels WHERE category_id=?"
+    if not include_hidden:
+        sql += " AND hidden=0"
+    return conn.execute(sql + " ORDER BY position", (category_id,)).fetchall()
+
+
+def list_live_channels(conn) -> list[sqlite3.Row]:
+    """Every visible live channel, in playlist → category → channel order ("All Channels")."""
+    return conn.execute(
+        """SELECT c.* FROM channels c LEFT JOIN categories g ON g.id = c.category_id
+           WHERE c.stream_type='live' AND c.hidden=0 AND COALESCE(g.hidden, 0)=0
+           ORDER BY c.playlist_id, COALESCE(g.position, 1e9), c.position"""
+    ).fetchall()
+
+
+def live_category_counts(conn) -> dict[int, int]:
+    """``{category_id: visible live channel count}`` in one pass."""
+    return {
+        r[0]: r[1] for r in conn.execute(
+            "SELECT category_id, COUNT(*) FROM channels "
+            "WHERE stream_type='live' AND hidden=0 AND category_id IS NOT NULL GROUP BY category_id")
+    }
+
+
+def list_favorites(conn) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM channels WHERE is_favorite=1 AND hidden=0 ORDER BY playlist_id, position"
+    ).fetchall()
+
+
+def set_favorite(conn, channel_id: int, favorite: bool = True) -> None:
+    conn.execute("UPDATE channels SET is_favorite=? WHERE id=?", (int(favorite), channel_id))
+
+
+def set_channel_hidden(conn, channel_id: int, hidden: bool = True) -> None:
+    conn.execute("UPDATE channels SET hidden=? WHERE id=?", (int(hidden), channel_id))
+
+
+def set_category_hidden(conn, category_id: int, hidden: bool = True) -> None:
+    conn.execute("UPDATE categories SET hidden=? WHERE id=?", (int(hidden), category_id))
+
+
+def list_media(conn, stream_type: str, category_id: int | None = None) -> list[sqlite3.Row]:
+    """Visible VOD (``'vod'``) or series (``'series'``) items, optionally for one category."""
+    sql = """SELECT c.* FROM channels c LEFT JOIN categories g ON g.id = c.category_id
+             WHERE c.stream_type=? AND c.hidden=0 AND COALESCE(g.hidden, 0)=0"""
+    args: list = [stream_type]
+    if category_id is not None:
+        sql += " AND c.category_id=?"
+        args.append(category_id)
+    sql += " ORDER BY c.playlist_id, COALESCE(g.position, 1e9), c.position"
+    return conn.execute(sql, args).fetchall()
+
+
+def media_category_counts(conn, stream_type: str) -> dict[int, int]:
+    return {
+        r[0]: r[1] for r in conn.execute(
+            "SELECT category_id, COUNT(*) FROM channels WHERE stream_type=? AND hidden=0 "
+            "AND category_id IS NOT NULL GROUP BY category_id", (stream_type,))
+    }
+
+
+def max_catchup_days(conn) -> int:
+    return conn.execute("SELECT COALESCE(MAX(catchup_days), 0) FROM channels "
+                        "WHERE stream_type='live'").fetchone()[0]
+
+
+# --------------------------------------------------------------------------- #
+# Watch progress (movies / episodes)
+# --------------------------------------------------------------------------- #
+
+WATCHED_FRACTION = 0.92      # past this, the item counts as finished
+MIN_RESUME_S = 30            # don't offer "Resume" for the first half minute
+
+
+def save_progress(conn, channel_id: int, episode_id: str | None, position: float,
+                  duration: float, title: str | None = None) -> bool:
+    """Store a resume point; near the end it is stored as watched instead. Returns ``watched``."""
+    position, duration = max(0.0, float(position or 0)), max(0.0, float(duration or 0))
+    watched = bool(duration) and (position >= duration * WATCHED_FRACTION or duration - position < 60)
+    conn.execute(
+        """INSERT INTO watch_progress (channel_id, episode_id, position, duration, watched, title, updated_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT (channel_id, episode_id) DO UPDATE SET
+               position=excluded.position, duration=excluded.duration, watched=excluded.watched,
+               title=COALESCE(excluded.title, title), updated_at=excluded.updated_at""",
+        (channel_id, episode_id or "", 0.0 if watched else position, duration, int(watched), title,
+         int(time.time())),
+    )
+    return watched
+
+
+def set_watched(conn, channel_id: int, episode_id: str | None, watched: bool,
+                title: str | None = None) -> None:
+    if watched:
+        conn.execute(
+            """INSERT INTO watch_progress (channel_id, episode_id, position, watched, title, updated_at)
+               VALUES (?,?,0,1,?,?)
+               ON CONFLICT (channel_id, episode_id) DO UPDATE SET
+                   position=0, watched=1, title=COALESCE(excluded.title, title),
+                   updated_at=excluded.updated_at""",
+            (channel_id, episode_id or "", title, int(time.time())))
+    else:
+        clear_progress(conn, channel_id, episode_id)
+
+
+def clear_progress(conn, channel_id: int, episode_id: str | None = None) -> None:
+    """Forget one resume point, or (``episode_id=None`` on a series) all of them."""
+    if episode_id is None:
+        conn.execute("DELETE FROM watch_progress WHERE channel_id=?", (channel_id,))
+    else:
+        conn.execute("DELETE FROM watch_progress WHERE channel_id=? AND episode_id=?",
+                     (channel_id, episode_id))
+
+
+def get_progress(conn, channel_id: int, episode_id: str | None = "") -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM watch_progress WHERE channel_id=? AND episode_id=?",
+                        (channel_id, episode_id or "")).fetchone()
+
+
+def series_progress(conn, channel_id: int) -> dict[str, sqlite3.Row]:
+    """``{episode_id: progress row}`` for every episode of a series with saved state."""
+    return {r["episode_id"]: r for r in conn.execute(
+        "SELECT * FROM watch_progress WHERE channel_id=? AND episode_id != ''", (channel_id,))}
+
+
+def resume_position(row) -> float:
+    """Seconds to resume from, or 0 when there is nothing worth resuming."""
+    if row is None or row["watched"] or row["position"] < MIN_RESUME_S:
+        return 0.0
+    return float(row["position"])
+
+
+def continue_watching(conn, stream_type: str, limit: int = 60) -> list[sqlite3.Row]:
+    """Movies / series with an unfinished resume point, most recently watched first."""
+    return conn.execute(
+        """SELECT c.* FROM channels c
+           JOIN (SELECT channel_id, MAX(updated_at) AS t FROM watch_progress
+                 WHERE watched=0 AND position >= ? GROUP BY channel_id) p ON p.channel_id = c.id
+           WHERE c.stream_type=? AND c.hidden=0 ORDER BY p.t DESC LIMIT ?""",
+        (MIN_RESUME_S, stream_type, limit),
+    ).fetchall()
+
+
+# --------------------------------------------------------------------------- #
+# EPG
+# --------------------------------------------------------------------------- #
+
+EPG_UPSERT = """
+INSERT INTO epg_programs (channel_epg_id, title, description, start_ts, end_ts)
+VALUES (?,?,?,?,?)
+ON CONFLICT (channel_epg_id, start_ts) DO UPDATE SET
+    title=excluded.title, description=excluded.description, end_ts=excluded.end_ts
+"""
+# Note: ON CONFLICT DO UPDATE (not INSERT OR REPLACE) so the FTS update trigger
+# fires; REPLACE's implicit delete skips triggers unless recursive_triggers is on.
+
+
+def insert_programs(conn, rows: Iterable[tuple[str, str, str | None, int, int]]) -> None:
+    """Upsert ``(channel_epg_id, title, description, start_ts, end_ts)`` rows."""
+    conn.executemany(EPG_UPSERT, rows)
+
+
+def prune_programs(conn, before_ts: int | None = None) -> int:
+    """Delete programmes that ended before ``before_ts`` (default: now)."""
+    cutoff = int(time.time()) if before_ts is None else before_ts
+    return conn.execute("DELETE FROM epg_programs WHERE end_ts < ?", (cutoff,)).rowcount
+
+
+def programs_for_channel(conn, channel_epg_id: str, start_ts: int, end_ts: int) -> list[sqlite3.Row]:
+    """Programmes overlapping ``[start_ts, end_ts)`` — uses the composite index."""
+    return conn.execute(
+        """SELECT * FROM epg_programs
+           WHERE channel_epg_id=? AND start_ts < ? AND end_ts > ?
+           ORDER BY start_ts""",
+        (channel_epg_id, end_ts, start_ts),
+    ).fetchall()
+
+
+def now_and_next(conn, channel_epg_id: str, at_ts: int | None = None) -> list[sqlite3.Row]:
+    at = int(time.time()) if at_ts is None else at_ts
+    return conn.execute(
+        """SELECT * FROM epg_programs
+           WHERE channel_epg_id=? AND end_ts > ? ORDER BY start_ts LIMIT 2""",
+        (channel_epg_id, at),
+    ).fetchall()
+
+
+# --------------------------------------------------------------------------- #
+# Search
+# --------------------------------------------------------------------------- #
+
+def fts_query(text: str) -> str:
+    """Turn free text into a safe FTS5 prefix query: ``bbc one`` -> ``"bbc"* "one"*``."""
+    tokens = [t.replace('"', '""') for t in text.split()]
+    return " ".join(f'"{t}"*' for t in tokens if t)
+
+
+def search_channels(conn, text: str, limit: int = 50,
+                    stream_type: str | None = None) -> list[sqlite3.Row]:
+    q = fts_query(text)
+    if not q:
+        return []
+    sql = """SELECT c.* FROM channels_fts f JOIN channels c ON c.id = f.rowid
+             WHERE channels_fts MATCH ? AND c.hidden = 0"""
+    args: list = [q]
+    if stream_type:
+        sql += " AND c.stream_type = ?"
+        args.append(stream_type)
+    sql += " ORDER BY bm25(channels_fts), c.position LIMIT ?"
+    args.append(limit)
+    return conn.execute(sql, args).fetchall()
+
+
+def search_programs(conn, text: str, limit: int = 50,
+                    from_ts: int | None = None) -> list[sqlite3.Row]:
+    q = fts_query(text)
+    if not q:
+        return []
+    cutoff = int(time.time()) if from_ts is None else from_ts
+    return conn.execute(
+        """SELECT p.* FROM epg_fts f JOIN epg_programs p ON p.id = f.rowid
+           WHERE epg_fts MATCH ? AND p.end_ts > ?
+           ORDER BY bm25(epg_fts, 10.0, 1.0), p.start_ts LIMIT ?""",
+        (q, cutoff, limit),
+    ).fetchall()

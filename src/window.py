@@ -1,0 +1,928 @@
+"""10-foot TV shell: full-window video with TiviMate-style D-pad overlays.
+
+Layers, bottom to top (all inside one ``Gtk.Overlay``):
+
+* :class:`Player` video, plus a splash label when nothing plays
+* :class:`InfoBanner`  – Now/Next banner (bottom)
+* :class:`ChannelDrawer` – rail · categories · channels (left)
+* :class:`NumberOSD`   – numeric channel entry (top right)
+* :class:`ChannelMenu` – long-press popup (center)
+* :class:`EpgGrid`     – full-screen TV Guide; the video shrinks into its PiP slot
+* :class:`VodBrowser`  – full-screen Movies / Series browser
+* :class:`PlaybackOSD` – position bar while a movie, episode or catch-up plays
+
+Playback has a *mode*: ``live`` (zapping, banner), ``catchup`` (a past programme
+from the guide) or ``vod`` (movie / episode, with resume points saved every
+few seconds). ``None`` means nothing has been played yet.
+
+Every remote action goes through :meth:`XlabWindow.on_action`, which offers it
+to the top-most open layer first. Exactly one layer owns focus at a time (or
+none, during plain playback); a ``notify::focus-widget`` watchdog puts focus
+back on the owning layer if anything ever moves it elsewhere.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+from . import db, parsers  # noqa: E402
+from .overlays import CSS as OVERLAY_CSS  # noqa: E402
+from .overlays.channel_drawer import (ALL, FAVORITES, ChannelDrawer, ChannelMenu,  # noqa: E402
+                                      MenuItem, channels_for)
+from .overlays.common import LogoCache, contains, fmt_time, label, now_next, stream_stats  # noqa: E402
+from .overlays.info_banner import InfoBanner  # noqa: E402
+from .overlays.number_osd import NumberOSD  # noqa: E402
+from .player import Player  # noqa: E402
+from .remote_input import Action, RemoteInput  # noqa: E402
+from .views import CSS as VIEWS_CSS  # noqa: E402
+from .views.common import PIP_RECT, fmt_clock  # noqa: E402
+from .views.epg_grid import EpgGrid  # noqa: E402
+from .views.vod_browser import PlaybackOSD, PlayRequest, VodBrowser  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+CSS = """
+/* ---- 10-foot TV theme ------------------------------------------------- */
+window.xlab, window.xlab .background { background-color: #0B0E14; color: #E8ECF4; }
+window.xlab { font-size: 20px; }
+
+/* Every D-pad-reachable widget gets a reserved 3px border so the focus ring
+   never shifts layout, plus a glow + slight zoom when it has focus. */
+window.xlab button,
+window.xlab row,
+window.xlab flowboxchild,
+window.xlab gridview > child,
+window.xlab listview > row {
+  border: 3px solid transparent;
+  border-radius: 12px;
+  transition: transform 120ms ease-out, background-color 120ms, box-shadow 120ms, opacity 120ms;
+}
+window.xlab button:focus,
+window.xlab row:focus,
+window.xlab flowboxchild:focus,
+window.xlab gridview > child:focus,
+window.xlab listview > row:focus,
+window.xlab entry:focus-within,
+window.xlab dropdown:focus-within > button {
+  border: 3px solid #1E90FF;
+  outline: none;
+  background-color: alpha(#1E90FF, 0.22);
+  box-shadow: 0 0 18px 2px alpha(#1E90FF, 0.55);
+  transform: scale(1.03);
+}
+.splash { font-size: 22px; color: alpha(#E8ECF4, 0.5); }
+""" + OVERLAY_CSS + VIEWS_CSS
+
+PROGRESS_SAVE_S = 10
+SEEK_SHORT, SEEK_LONG, SEEK_BACK = 30, 600, -10
+
+
+def install_css() -> None:
+    provider = Gtk.CssProvider()
+    provider.load_from_string(CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+
+
+def _key_str(key) -> str:
+    return str(key)
+
+
+def _key_parse(s: str | None):
+    if not s:
+        return None
+    return int(s) if s.isdigit() else s
+
+
+# --------------------------------------------------------------------------- #
+# Main window
+# --------------------------------------------------------------------------- #
+
+class XlabWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, conn, enable_cec: bool = True):
+        super().__init__(application=app, title="xlab-tv")
+        self.add_css_class("xlab")
+        self.set_default_size(1280, 720)
+        self.conn = conn
+        self.logos = LogoCache()
+
+        self.zap_list: list = []         # channels we zap through (the category tuned from)
+        self.zap_key = ALL               # category key of zap_list
+        self.current = None              # sqlite Row of the playing channel
+        self.current_number = 0
+        self.prev: tuple[int, object] | None = None   # (channel id, category key) for recall
+        self._focus_check = 0
+        self.mode: str | None = None     # live | catchup | vod (None: nothing played yet)
+        self.media: PlayRequest | None = None   # what plays in vod/catchup mode
+        self._play_failed = False
+        self._save_timer = 0
+
+        self._build_ui()
+        self.remote = RemoteInput(self, self.on_action, enable_cec=enable_cec)
+
+        vol = db.get_setting(conn, "volume")
+        if vol:
+            self.player.set_volume(float(vol))
+
+        self.player.connect("playback-started", self._on_playback_started)
+        self.player.connect("playback-error", self._on_playback_error)
+        self.player.connect("eof", self._on_eof)
+        self.connect("close-request", self._on_close)
+        self.connect("notify::focus-widget", self._on_focus_moved)
+        GLib.idle_add(self._auto_tune)
+
+    # -- UI construction ---------------------------------------------------- #
+
+    def _build_ui(self):
+        self.toasts = Adw.ToastOverlay()
+        overlay = Gtk.Overlay()
+        self.toasts.set_child(overlay)
+        self.set_content(self.toasts)
+
+        self.player = Player()
+        overlay.set_child(self.player)
+
+        self.splash = label("Press OK to browse channels", "splash", xalign=0.5, ellipsize=False)
+        self.splash.set_halign(Gtk.Align.CENTER)
+        self.splash.set_valign(Gtk.Align.CENTER)
+        self.splash.set_can_target(False)
+        overlay.add_overlay(self.splash)
+
+        self.banner = InfoBanner(self.conn, self.logos, on_pill=self._on_pill,
+                                 get_info=self.player.get_stream_info)
+        overlay.add_overlay(self.banner)
+
+        self.drawer = ChannelDrawer(
+            self.conn, self.logos,
+            on_tune=self._tune_from_drawer,
+            on_menu=self.open_channel_menu,
+            on_nav=self._on_nav,
+            get_playing=lambda: (self.current, self.zap_key),
+            is_blocked=lambda: self.menu.is_open() or self.get_visible_dialog() is not None,
+            on_closed=self._check_focus_soon,
+        )
+        overlay.add_overlay(self.drawer)
+
+        self.numbers = NumberOSD(resolve=self._number_name, on_commit=self._tune_number)
+        overlay.add_overlay(self.numbers)
+
+        self.osd = PlaybackOSD(self._media_position)
+        overlay.add_overlay(self.osd)
+
+        self.guide = EpgGrid(
+            self.conn, self.logos,
+            get_playing=lambda: (self.current, self.mode),
+            on_tune=self._tune_from_guide,
+            on_fullscreen=self.close_guide,
+            on_catchup=self.play_catchup,
+            on_nav=self._on_nav,
+            on_closed=self._on_view_closed,
+            toast=lambda t: self.toast(t, 3),
+        )
+        overlay.add_overlay(self.guide)
+
+        self.vod = VodBrowser(
+            self.conn,
+            on_play=self.play_media,
+            on_nav=self._on_nav,
+            on_closed=self._on_vod_closed,
+            toast=lambda t: self.toast(t, 3),
+        )
+        overlay.add_overlay(self.vod)
+
+        self.menu = ChannelMenu(on_closed=self._on_menu_closed)
+        overlay.add_overlay(self.menu)
+
+        act = Gio.SimpleAction.new("toggle-fullscreen", None)
+        act.connect("activate", lambda *_: self.toggle_fullscreen())
+        self.add_action(act)
+
+    # -- data ---------------------------------------------------------------- #
+
+    def reload(self):
+        """Playlists/channels changed (import, delete): refresh lists and the zap list."""
+        if self.zap_key is not None:
+            self.zap_list = channels_for(self.conn, self.zap_key)
+        self.drawer.reload()
+        self.guide.reload()
+        self.vod.reload()
+
+    def _refresh_current(self):
+        if self.current is not None:
+            self.current = db.get_channel(self.conn, self.current["id"]) or self.current
+
+    # -- playback ------------------------------------------------------------ #
+
+    def tune(self, channel, number: int | None = None, key=None, rows: list | None = None):
+        if not channel["stream_url"]:
+            self.toast(f'{channel["name"]}: no stream URL')
+            return
+        old_key = self.zap_key
+        if rows is not None:
+            self.zap_list, self.zap_key = rows, key
+        if number is None:
+            ids = [c["id"] for c in self.zap_list]
+            number = ids.index(channel["id"]) + 1 if channel["id"] in ids else 0
+        if self.current is not None and self.current["id"] != channel["id"]:
+            self.prev = (self.current["id"], old_key)
+        self._end_media()
+        self.current = channel
+        self.current_number = number
+        self.mode = "live"
+        self._play(channel["stream_url"])
+        db.set_setting(self.conn, "last_channel_id", channel["id"])
+        db.set_setting(self.conn, "last_category", _key_str(self.zap_key))
+        self.drawer.set_playing(channel["id"])
+        self.guide.set_playing()
+        if not (self.drawer.is_open() or self.menu.is_open() or self.guide.is_open() or self.vod.is_open()):
+            self.banner.show(channel, number)
+
+    def _play(self, url: str, start: float | None = None):
+        self._play_failed = False
+        self.splash.set_visible(False)
+        self.player.play(url, start)
+
+    def _tune_from_guide(self, channel, number, key, rows):
+        self.tune(channel, number, key, rows)
+
+    def _tune_from_drawer(self, channel, number, key, rows):
+        self.drawer.close()
+        self.tune(channel, number, key, rows)
+
+    def zap(self, step: int):
+        """``+1`` = next channel (higher number), ``-1`` = previous; wraps around."""
+        if not self.zap_list:
+            self.zap_list = channels_for(self.conn, self.zap_key)
+        if not self.zap_list:
+            return
+        ids = [c["id"] for c in self.zap_list]
+        idx = ids.index(self.current["id"]) if self.current is not None and self.current["id"] in ids else -1
+        idx = (idx + step) % len(self.zap_list)
+        self.tune(self.zap_list[idx], idx + 1)
+
+    def recall(self):
+        """Last Channel Recall: jump back to the previously watched channel (and back again)."""
+        ch = db.get_channel(self.conn, self.prev[0]) if self.prev else None
+        if ch is None:
+            self.toast("No previous channel", 2)
+            return
+        key = self.prev[1]
+        rows = channels_for(self.conn, key)
+        if ch["id"] not in [r["id"] for r in rows]:
+            key, rows = ALL, channels_for(self.conn, ALL)
+        self.tune(ch, None, key, rows)
+
+    def _auto_tune(self):
+        cid = db.get_setting(self.conn, "last_channel_id")
+        ch = db.get_channel(self.conn, int(cid)) if cid else None
+        if ch is None:
+            log.info("no last channel to auto-tune")
+            self.drawer.open()
+            return GLib.SOURCE_REMOVE
+        key = _key_parse(db.get_setting(self.conn, "last_category"))
+        if key is None:
+            key = ch["category_id"] if ch["category_id"] is not None else ALL
+        rows = channels_for(self.conn, key)
+        if ch["id"] not in [r["id"] for r in rows]:
+            key, rows = ALL, channels_for(self.conn, ALL)
+        log.info("auto-tune to last channel: %s", ch["name"])
+        self.tune(ch, None, key, rows)
+        return GLib.SOURCE_REMOVE
+
+    def _on_playback_started(self, _p):
+        if self.banner.is_visible():
+            self.banner.refresh()
+
+    def _on_playback_error(self, _p, msg):
+        self._play_failed = True
+        if self.mode in ("vod", "catchup") and self.media is not None:
+            self.toast(f"{self.media.title}: {msg}")
+            self.stop_media()
+            return
+        name = self.current["name"] if self.current is not None else "Stream"
+        self.toast(f"{name}: {msg}")
+        self.splash.set_label("Playback failed — press OK to pick another channel")
+        self.splash.set_visible(not (self.guide.is_open() or self.vod.is_open()))
+        self.guide.set_playing()
+
+    def _on_eof(self, _p):
+        if self.mode in ("vod", "catchup") and self.media is not None:
+            self.stop_media(finished=True)
+
+    # -- TV Guide ------------------------------------------------------------- #
+
+    def open_guide(self):
+        if self.mode == "vod":
+            self.stop_media(reopen=False)
+            self._resume_live()
+        self.vod.close()
+        self.banner.hide()
+        self.drawer.close()
+        self.menu.close()
+        self.osd.hide()
+        self.splash.set_visible(False)
+        self.player.set_pip(PIP_RECT)
+        self.guide.open(self.zap_key)
+        self._check_focus_soon()
+
+    def close_guide(self):
+        """Leave the guide to full-screen playback (BACK / OK on the playing channel)."""
+        self.guide.close()
+
+    def _on_view_closed(self):
+        self.player.set_pip(None)
+        self.splash.set_visible(self.player.current_url is None or self._play_failed)
+        if self.mode == "live" and self.current is not None and not self.vod.is_open():
+            self.banner.show(self.current, self.current_number)
+        self._check_focus_soon()
+
+    # -- catch-up / movies / episodes -------------------------------------------- #
+
+    def play_catchup(self, channel, start: int, end: int, title: str):
+        url = parsers.catchup_url_for(db.get_playlist(self.conn, channel["playlist_id"]), channel, start, end)
+        if url is None:
+            self.toast(f'{channel["name"]}: this playlist doesn’t offer catch-up URLs')
+            return
+        self._end_media()
+        self.current = channel
+        self.mode = "catchup"
+        self.media = PlayRequest(url, title, f'{channel["name"]}  ·  {fmt_time(start)} – {fmt_time(end)}  ·  catch-up',
+                                 channel["id"], "", 0)
+        self.drawer.set_playing(channel["id"])
+        self.guide.close()
+        self._play(url)
+        self.osd.set_media(self.media.title, self.media.subtitle)
+        self.osd.show()
+
+    def play_media(self, req: PlayRequest):
+        """Play a movie / episode full screen (from the browser)."""
+        self._end_media()
+        self.mode = "vod"
+        self.media = req
+        self.vod.suspend()
+        self.player.set_pip(None)
+        self._play(req.url, req.start or None)
+        self.osd.set_media(req.title, req.subtitle + (f"  ·  resumed at {fmt_clock(req.start)}" if req.start else ""))
+        self.osd.show()
+        self._save_timer = GLib.timeout_add_seconds(PROGRESS_SAVE_S, self._save_progress)
+
+    def _media_position(self):
+        return self.player.time_pos(), self.player.duration(), self.player.is_paused()
+
+    def _save_progress(self, final: bool = False) -> bool:
+        """Store the resume point; returns ``True`` (timer: keep going) / ``watched`` when final."""
+        req = self.media
+        if req is None or self.mode != "vod":
+            return False
+        pos, dur = self.player.time_pos(), self.player.duration()
+        if pos is not None and dur:
+            watched = db.save_progress(self.conn, req.channel_id, req.episode_id, pos, dur, req.title)
+            return watched if final else True
+        return False if final else True
+
+    def _end_media(self):
+        """Forget the current movie/catch-up session (saving a movie's position first)."""
+        if self.mode == "vod":
+            self._save_progress(final=True)
+        if self._save_timer:
+            GLib.source_remove(self._save_timer)
+            self._save_timer = 0
+        self.media = None
+        self.osd.hide()
+
+    def stop_media(self, finished: bool = False, reopen: bool = True):
+        """Leave vod/catch-up playback: movies go back to the browser, catch-up to the guide."""
+        mode, req = self.mode, self.media
+        if finished and mode == "vod" and req is not None:
+            dur = self.player.duration() or 0
+            db.save_progress(self.conn, req.channel_id, req.episode_id, dur, dur, req.title)
+            if self._save_timer:
+                GLib.source_remove(self._save_timer)
+                self._save_timer = 0
+            self.mode = None  # already saved as watched
+        self._end_media()
+        self.mode = None
+        self.player.stop()
+        if not reopen:
+            return
+        if mode == "vod":
+            self.vod.resume(finished_episode=req.episode_id if finished and req and req.episode_id else None)
+        elif mode == "catchup":
+            self._resume_live()
+            self.open_guide()
+        self._check_focus_soon()
+
+    def _resume_live(self):
+        if self.current is not None:
+            self.tune(self.current, self.current_number)
+        else:
+            self.splash.set_label("Press OK to browse channels")
+
+    # -- number entry ---------------------------------------------------------- #
+
+    def _zap_rows(self) -> list:
+        if not self.zap_list:
+            self.zap_list = channels_for(self.conn, self.zap_key)
+        return self.zap_list
+
+    def _number_name(self, n: int) -> str | None:
+        rows = self._zap_rows()
+        return rows[n - 1]["name"] if 1 <= n <= len(rows) else None
+
+    def _tune_number(self, n: int):
+        rows = self._zap_rows()
+        if not 1 <= n <= len(rows):
+            self.toast(f"No channel {n}", 2)
+            return
+        self.drawer.close()
+        self.menu.close()
+        if self.mode == "vod":
+            self.stop_media(reopen=False)
+        self.tune(rows[n - 1], n, self.zap_key, rows)
+
+    # -- channel actions ------------------------------------------------------- #
+
+    def toggle_favorite(self, channel):
+        channel = db.get_channel(self.conn, channel["id"]) or channel
+        fav = not channel["is_favorite"]
+        db.set_favorite(self.conn, channel["id"], fav)
+        self.toast(("Added to" if fav else "Removed from") + f' Favorites: {channel["name"]}', 2)
+        self._refresh_current()
+        if self.zap_key == FAVORITES:
+            self.zap_list = channels_for(self.conn, FAVORITES)
+        updated = db.get_channel(self.conn, channel["id"])
+        if updated is not None:
+            self.banner.update_channel(updated)
+        self.drawer.reload()
+
+    def hide_channel(self, channel):
+        db.set_channel_hidden(self.conn, channel["id"], True)
+        self.toast(f'Hidden: {channel["name"]}', 2)
+        self.zap_list = channels_for(self.conn, self.zap_key)
+        self.drawer.reload()
+
+    def cycle_audio(self) -> str:
+        t = self.player.cycle_audio()
+        self.toast(f"Audio: {t}", 2)
+        return t
+
+    def cycle_subtitles(self) -> str:
+        t = self.player.cycle_subtitles()
+        self.toast(f"Subtitles: {t}", 2)
+        return t
+
+    def _on_pill(self, key: str):
+        if key == "guide":
+            self.open_guide()
+        elif key == "audio":
+            self.cycle_audio()
+        elif key == "subtitles":
+            self.cycle_subtitles()
+        elif key == "favorite" and self.current is not None:
+            self.toggle_favorite(self.current)
+
+    def _on_nav(self, name: str):
+        if name == "settings":
+            self.open_playlist_manager()
+        elif name == "guide":
+            self.open_guide()
+        elif name in ("movies", "series"):
+            self.open_vod(name)
+        elif name == "live":
+            self.guide.close()
+            self.vod.close()
+            self.drawer.close()
+
+    def open_vod(self, kind: str):
+        """Movies / Series browser. Live playback stops while browsing (resumes on BACK)."""
+        if self.mode == "vod":
+            self.stop_media(reopen=False)
+        self.guide.close()
+        self.drawer.close()
+        self.menu.close()
+        self.banner.hide()
+        self.osd.hide()
+        self.player.set_pip(None)
+        if self.mode in ("live", "catchup"):
+            self._end_media()
+            self.mode = None
+            self.player.stop()
+        self.splash.set_visible(False)
+        self.vod.open(kind)
+        self._check_focus_soon()
+
+    def _on_vod_closed(self):
+        if not self.guide.is_open() and self.mode is None:
+            self._resume_live()
+            if self.current is None:
+                self.splash.set_visible(True)
+        self._check_focus_soon()
+
+    # -- long-press popup ------------------------------------------------------- #
+
+    def open_channel_menu(self, channel, number: int = 0, page: str = "menu"):
+        # Opened once OK is released so the release can't land on the fresh popup.
+        self.remote.after_ok_release(lambda: self._open_channel_menu(channel, number, page))
+
+    def _open_channel_menu(self, channel, number: int, page: str):
+        channel = db.get_channel(self.conn, channel["id"]) or channel
+        playing = self.current is not None and self.current["id"] == channel["id"]
+        info = self.player.get_stream_info() if playing else {}
+        idx = {}
+
+        def track_item(kind: str):
+            if not playing:
+                return MenuItem(f"{kind.title()}: tune in to change", None, sensitive=False)
+            current = info.get("audio_track" if kind == "audio" else "subtitle_track") or "Off"
+
+            def cycle():
+                t = self.cycle_audio() if kind == "audio" else self.cycle_subtitles()
+                self.menu.set_item_text(idx[kind], f"{kind.title()}: {t}")
+            return MenuItem(f"{kind.title()}: {current}", cycle, keep_open=True)
+
+        items = [MenuItem("Remove from Favorites" if channel["is_favorite"] else "Add to Favorites",
+                          lambda: self.toggle_favorite(channel))]
+        idx["audio"] = len(items)
+        items.append(track_item("audio"))
+        idx["subtitles"] = len(items)
+        items.append(track_item("subtitles"))
+        items += [MenuItem("Hide Channel", lambda: self.hide_channel(channel)),
+                  MenuItem("Channel Info", None)]
+
+        cur, nxt = now_next(self.conn, channel)
+        cat = self.conn.execute("SELECT name FROM categories WHERE id=?",
+                                (channel["category_id"],)).fetchone() if channel["category_id"] else None
+        pl = db.get_playlist(self.conn, channel["playlist_id"])
+        rows = [("Number", str(number) if number else "—"),
+                ("Group", cat[0] if cat else "—"),
+                ("Playlist", pl["name"] if pl else "—"),
+                ("EPG ID", channel["epg_channel_id"] or "—"),
+                ("Catch-up", f'{channel["catchup_days"]} days' if channel["catchup_days"] else "No")]
+        if cur:
+            rows.append(("Now", f'{fmt_time(cur["start_ts"])}–{fmt_time(cur["end_ts"])}  {cur["title"]}'))
+        if nxt:
+            rows.append(("Next", f'{fmt_time(nxt["start_ts"])}–{fmt_time(nxt["end_ts"])}  {nxt["title"]}'))
+        if playing and stream_stats(info):
+            rows.append(("Stream", stream_stats(info)))
+        subtitle = f"{number}  ·  " if number else ""
+        subtitle += "Now playing" if playing else (cat[0] if cat else "Channel options")
+
+        if not self.drawer.is_open():
+            self.banner.hide()
+        self.menu.open(channel["name"], subtitle, items, rows,
+                       cur["description"] if cur else None, page)
+
+    def _on_menu_closed(self):
+        if self.drawer.is_open():
+            self.drawer.poke()
+            self.drawer.restore_focus()
+        self._check_focus_soon()
+
+    # -- overlays / focus -------------------------------------------------------- #
+
+    def _focus_owner(self):
+        """The layer that must hold focus right now (``None`` = plain playback)."""
+        dialog = self.get_visible_dialog()
+        if dialog is not None:
+            return dialog
+        for layer in (self.menu, self.vod, self.guide, self.drawer):
+            if layer.is_open():
+                return layer
+        if self.banner.pills_focused():
+            return self.banner
+        return None
+
+    def _on_focus_moved(self, *_):
+        self._check_focus_soon()
+
+    def _check_focus_soon(self):
+        if not self._focus_check:
+            self._focus_check = GLib.idle_add(self._check_focus)
+
+    def _check_focus(self):
+        self._focus_check = 0
+        owner = self._focus_owner()
+        focus = self.get_focus()
+        if isinstance(owner, Adw.Dialog):
+            # Dialogs use GTK's own arrow navigation; just make sure something in them is focused.
+            if not contains(owner, focus):
+                owner.child_focus(Gtk.DirectionType.TAB_FORWARD)
+            return GLib.SOURCE_REMOVE
+        if owner is None:
+            if focus is not None:
+                log.debug("focus guard: dropping stray focus on %s", type(focus).__name__)
+                self.set_focus(None)
+        elif not contains(owner, focus):
+            log.debug("focus guard: %s lost focus (now %s) — restoring", type(owner).__name__,
+                      type(focus).__name__ if focus else None)
+            owner.restore_focus()
+        return GLib.SOURCE_REMOVE
+
+    def toast(self, text: str, timeout: int = 3):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=timeout))
+
+    def toggle_fullscreen(self):
+        if self.is_fullscreen():
+            self.unfullscreen()
+        else:
+            self.fullscreen()
+
+    # -- Playlist Manager ----------------------------------------------------- #
+
+    def open_playlist_manager(self):
+        dlg = PlaylistManager(self)
+        dlg.connect("closed", lambda *_: (self.reload(), self._check_focus_soon()))
+        dlg.present(self)
+        self._check_focus_soon()
+
+    # -- remote actions ------------------------------------------------------- #
+
+    def on_action(self, action: Action, digit: int | None) -> bool:
+        dialog = self.get_visible_dialog()
+        if dialog is not None:
+            if action is Action.BACK:
+                dialog.close()
+                return True
+            if action in (Action.OK_SHORT, Action.OK_LONG):
+                return self._activate_focus()
+            return False  # arrows etc: native dialog navigation
+
+        if self.menu.is_open():
+            return self.menu.handle(action) or self._media_action(action, digit, digits=False) or True
+        if self.vod.is_open():
+            return self.vod.handle(action, digit) or self._media_action(action, digit, digits=False) or True
+        if self.guide.is_open():
+            return self.guide.handle(action, digit) or self._media_action(action, digit, digits=False) or True
+        if self.drawer.is_open():
+            if action is Action.GUIDE:
+                self.open_guide()
+                return True
+            return self.drawer.handle(action, digit) or self._media_action(action, digit) or True
+        if self.mode in ("vod", "catchup"):
+            return self._playback_action(action, digit)
+        if self.banner.pills_focused() and self.banner.handle(action):
+            return True
+        if self.numbers.is_active():
+            if action is Action.OK_SHORT:
+                self.numbers.commit()
+                return True
+            if action is Action.BACK:
+                self.numbers.cancel()
+                return True
+
+        match action:
+            case Action.GUIDE:
+                self.open_guide()
+            case Action.OK_SHORT | Action.DPAD_LEFT:
+                self.banner.hide()
+                self.drawer.open()
+            case Action.OK_LONG:
+                if self.current is not None:
+                    self.open_channel_menu(self.current, self.current_number)
+            case Action.DPAD_RIGHT:
+                self.recall()
+            case Action.DPAD_UP | Action.CH_UP:
+                self.zap(1)
+            case Action.DPAD_DOWN:
+                if self.banner.is_visible():
+                    self.banner.focus_pills()
+                else:
+                    self.zap(-1)
+            case Action.CH_DOWN:
+                self.zap(-1)
+            case Action.INFO:
+                if self.banner.is_visible():
+                    self.banner.hide()
+                elif self.current is not None:
+                    self._refresh_current()
+                    self.banner.show(self.current, self.current_number)
+            case Action.BACK:
+                if self.banner.is_visible():
+                    self.banner.hide()
+            case _:
+                return self._media_action(action, digit)
+        return True
+
+    def _playback_action(self, action: Action, digit: int | None) -> bool:
+        """Full-screen movie / episode / catch-up: seek, pause, BACK to where we came from."""
+        vod = self.mode == "vod"
+        match action:
+            case Action.OK_SHORT | Action.PLAY_PAUSE:
+                self.player.toggle_pause()
+                self.osd.show()
+            case Action.DPAD_LEFT | Action.DPAD_RIGHT:
+                self.player.seek(SEEK_BACK if action is Action.DPAD_LEFT else SEEK_SHORT)
+                self.osd.show()
+            case Action.CH_UP | Action.CH_DOWN if vod:
+                self.player.seek(SEEK_LONG if action is Action.CH_UP else -SEEK_LONG)
+                self.osd.show()
+            case Action.CH_UP | Action.CH_DOWN | Action.DPAD_UP | Action.DPAD_DOWN if not vod:
+                self._end_media()   # zapping leaves catch-up for live TV
+                self.zap(1 if action in (Action.CH_UP, Action.DPAD_UP) else -1)
+            case Action.DPAD_UP | Action.DPAD_DOWN | Action.OK_LONG:
+                self.osd.show()
+            case Action.INFO:
+                if self.osd.get_reveal_child():
+                    self.osd.hide()
+                else:
+                    self.osd.show()
+            case Action.BACK:
+                self.stop_media()
+            case Action.GUIDE:
+                self.open_guide()   # stops a movie (saving its position) and resumes live
+            case _:
+                return self._media_action(action, digit)
+        return True
+
+    def _media_action(self, action: Action, digit: int | None, digits: bool = True) -> bool:
+        """Keys that work the same whatever overlay is open."""
+        match action:
+            case Action.PLAY_PAUSE:
+                self.toast("Paused" if self.player.toggle_pause() else "Playing", 1)
+            case Action.VOLUME_UP | Action.VOLUME_DOWN:
+                v = self.player.change_volume(5 if action is Action.VOLUME_UP else -5)
+                db.set_setting(self.conn, "volume", int(v))
+                self.toast(f"Volume {v:.0f}%", 1)
+            case Action.MUTE:
+                self.toast("Muted" if self.player.toggle_mute() else "Unmuted", 1)
+            case Action.AUDIO_TRACK:
+                self.cycle_audio()
+            case Action.SUBTITLES:
+                self.cycle_subtitles()
+            case Action.DIGIT if digits and digit is not None:
+                self.numbers.push(digit)
+            case _:
+                return False
+        return True
+
+    def _activate_focus(self) -> bool:
+        focus = self.get_focus()
+        # Focus may sit on an inner widget (e.g. a row's child); walk up to something activatable.
+        w = focus
+        while w is not None:
+            if isinstance(w, (Gtk.Button, Gtk.ListBoxRow, Gtk.FlowBoxChild, Gtk.Switch, Gtk.CheckButton,
+                              Gtk.MenuButton, Gtk.DropDown)) or w.get_focusable():
+                w.activate()
+                return True
+            w = w.get_parent()
+        return False
+
+    def _on_close(self, *_):
+        if self.mode == "vod":
+            self._save_progress(final=True)
+        self.remote.close()
+        self.player.shutdown()
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Playlist Manager dialog
+# --------------------------------------------------------------------------- #
+
+class PlaylistManager(Adw.PreferencesDialog):
+    def __init__(self, win: XlabWindow):
+        super().__init__(title="Playlist Manager")
+        self.win = win
+        self.set_search_enabled(False)
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        self.list_group = Adw.PreferencesGroup(title="Playlists")
+        page.add(self.list_group)
+        self._rows: list = []
+
+        add = Adw.PreferencesGroup(title="Add Playlist",
+                                   description="Xtream Codes login or an M3U/M3U8 URL or file path")
+        page.add(add)
+        self.type_row = Adw.ComboRow(title="Type", model=Gtk.StringList.new(["Xtream Codes", "M3U"]))
+        self.type_row.connect("notify::selected", lambda *_: self._sync_type())
+        self.name_row = Adw.EntryRow(title="Name")
+        self.url_row = Adw.EntryRow(title="Server URL")
+        self.user_row = Adw.EntryRow(title="Username")
+        self.pass_row = Adw.PasswordEntryRow(title="Password")
+        self.epg_row = Adw.EntryRow(title="EPG URL (optional)")
+        for r in (self.type_row, self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row):
+            add.add(r)
+        self.add_btn = Gtk.Button(label="Add & Import", halign=Gtk.Align.END, margin_top=12)
+        self.add_btn.add_css_class("suggested-action")
+        self.add_btn.add_css_class("pill")
+        self.add_btn.connect("clicked", self._on_add)
+        add.add(self.add_btn)
+
+        self._sync_type()
+        self._refresh()
+
+    def _sync_type(self):
+        xtream = self.type_row.get_selected() == 0
+        self.url_row.set_title("Server URL" if xtream else "Playlist URL or path")
+        self.user_row.set_visible(xtream)
+        self.pass_row.set_visible(xtream)
+
+    def _refresh(self):
+        for r in self._rows:
+            self.list_group.remove(r)
+        self._rows.clear()
+        playlists = db.list_playlists(self.win.conn)
+        if not playlists:
+            r = Adw.ActionRow(title="No playlists yet", subtitle="Add one below")
+            self.list_group.add(r)
+            self._rows.append(r)
+        for pl in playlists:
+            updated = time.strftime("%Y-%m-%d %H:%M", time.localtime(pl["last_updated"])) \
+                if pl["last_updated"] else "never"
+            row = Adw.ActionRow(title=GLib.markup_escape_text(pl["name"]),
+                                subtitle=f'{pl["type"].upper()} · updated {updated}')
+            refresh = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER,
+                                 tooltip_text="Refresh")
+            refresh.connect("clicked", lambda _b, pid=pl["id"]: self._import(pid))
+            delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Delete")
+            delete.add_css_class("destructive-action")
+            delete.connect("clicked", lambda _b, p=pl: self._confirm_delete(p))
+            row.add_suffix(refresh)
+            row.add_suffix(delete)
+            self.list_group.add(row)
+            self._rows.append(row)
+
+    def _on_add(self, _btn):
+        xtream = self.type_row.get_selected() == 0
+        name = self.name_row.get_text().strip()
+        url = self.url_row.get_text().strip()
+        user, pw = self.user_row.get_text().strip(), self.pass_row.get_text()
+        epg = self.epg_row.get_text().strip() or None
+        if not url or (xtream and not (user and pw)):
+            self.add_toast(Adw.Toast(title="URL" + (", username and password" if xtream else "") + " required"))
+            return
+        pid = db.add_playlist(self.win.conn, name or url, "xtream" if xtream else "m3u", url,
+                              user if xtream else None, pw if xtream else None, epg)
+        for r in (self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row):
+            r.set_text("")
+        self._refresh()
+        self._import(pid)
+
+    def _confirm_delete(self, pl):
+        dlg = Adw.AlertDialog(heading=f'Delete “{pl["name"]}”?',
+                              body="Its channels, favourites and hidden settings are removed.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, resp):
+            if resp == "delete":
+                db.delete_playlist(self.win.conn, pl["id"])
+                self._refresh()
+                self.win.reload()
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def _import(self, playlist_id: int):
+        self.add_toast(Adw.Toast(title="Importing… this can take a minute", timeout=2))
+        win = self.win
+
+        def work():
+            # Own connection: sqlite connections aren't safe to share across threads mid-transaction.
+            conn = db.connect()
+            try:
+                pl = db.get_playlist(conn, playlist_id)
+                if pl["type"] == "xtream":
+                    client = parsers.XtreamClient(pl["url"], pl["username"], pl["password"])
+                    counts = parsers.import_xtream(conn, playlist_id, client)
+                    msg = f'{pl["name"]}: {counts.get("live", 0)} channels'
+                else:
+                    n = parsers.import_m3u(conn, playlist_id, parsers.load_m3u(pl["url"]))
+                    msg = f'{pl["name"]}: {n} channels'
+                GLib.idle_add(done, msg, False)
+                epg = db.get_playlist(conn, playlist_id)["epg_url"]
+                if epg:
+                    try:
+                        # Keep as much past guide as the longest catch-up archive (min. 1 day).
+                        keep_days = max(1, min(14, db.max_catchup_days(conn)))
+                        progs = parsers.import_xmltv(conn, epg, prune_before=int(time.time()) - keep_days * 86400)
+                        GLib.idle_add(done, f"Guide: {progs} programmes", False)
+                    except Exception as e:  # guide failures shouldn't hide the channel import
+                        log.warning("EPG import failed: %s", e)
+                        GLib.idle_add(done, f"Guide import failed: {e}", True)
+            except Exception as e:
+                log.exception("playlist import failed")
+                GLib.idle_add(done, f"Import failed: {e}", True)
+            finally:
+                conn.close()
+
+        def done(msg, _error):
+            win.toast(msg, 4)
+            win.reload()
+            if self.get_root() is not None:
+                self._refresh()
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, name="import", daemon=True).start()

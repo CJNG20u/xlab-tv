@@ -1,0 +1,485 @@
+"""Playlist and guide parsers for xlab-tv: Xtream Codes API, M3U, and streaming XMLTV."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import os
+import re
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import IO, Any
+
+from . import db
+
+USER_AGENT = "Lavf/60.16.100"
+HTTP_TIMEOUT = 30
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+
+def http_open(url: str, timeout: float = HTTP_TIMEOUT):
+    """Open ``url`` with the player User-Agent. Returns a streaming response."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def http_get_text(url: str, timeout: float = HTTP_TIMEOUT) -> str:
+    with http_open(url, timeout) as resp:
+        raw = resp.read()
+        charset = resp.headers.get_content_charset() or "utf-8"
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw.decode(charset, errors="replace")
+
+
+def http_get_json(url: str, timeout: float = HTTP_TIMEOUT) -> Any:
+    text = http_get_text(url, timeout).strip()
+    return json.loads(text) if text else None
+
+
+# --------------------------------------------------------------------------- #
+# Xtream Codes
+# --------------------------------------------------------------------------- #
+
+class XtreamError(RuntimeError):
+    pass
+
+
+class XtreamClient:
+    """Minimal ``player_api.php`` client.
+
+    ``output`` is the live container: ``"ts"`` (MPEG-TS) or ``"m3u8"`` (HLS).
+    """
+
+    def __init__(self, server: str, username: str, password: str, output: str = "ts",
+                 timeout: float = HTTP_TIMEOUT):
+        server = server.strip().rstrip("/")
+        if not re.match(r"^https?://", server, re.I):
+            server = "http://" + server
+        # Accept a pasted full URL such as http://host:8080/player_api.php?...
+        parts = urllib.parse.urlsplit(server)
+        self.base = f"{parts.scheme}://{parts.netloc}"
+        self.username = username
+        self.password = password
+        if output not in ("ts", "m3u8"):
+            raise ValueError("output must be 'ts' or 'm3u8'")
+        self.output = output
+        self.timeout = timeout
+
+    # -- API ---------------------------------------------------------------- #
+
+    def api_url(self, action: str | None = None, **params) -> str:
+        q = {"username": self.username, "password": self.password}
+        if action:
+            q["action"] = action
+        q.update({k: v for k, v in params.items() if v is not None})
+        return f"{self.base}/player_api.php?{urllib.parse.urlencode(q)}"
+
+    def _call(self, action: str | None = None, **params) -> Any:
+        data = http_get_json(self.api_url(action, **params), self.timeout)
+        if isinstance(data, dict) and data.get("user_info", {}).get("auth") == 0:
+            raise XtreamError("Xtream authentication failed")
+        return data
+
+    def _list(self, action: str, **params) -> list[dict]:
+        data = self._call(action, **params)
+        # Some panels return {} or null instead of [] for empty lists.
+        if isinstance(data, dict):
+            return list(data.values()) if data else []
+        return data or []
+
+    def authenticate(self) -> dict:
+        data = self._call()
+        if not isinstance(data, dict) or "user_info" not in data:
+            raise XtreamError("Unexpected player_api.php response")
+        return data
+
+    def get_live_categories(self) -> list[dict]:
+        return self._list("get_live_categories")
+
+    def get_live_streams(self, category_id: str | None = None) -> list[dict]:
+        return self._list("get_live_streams", category_id=category_id)
+
+    def get_vod_categories(self) -> list[dict]:
+        return self._list("get_vod_categories")
+
+    def get_vod_streams(self, category_id: str | None = None) -> list[dict]:
+        return self._list("get_vod_streams", category_id=category_id)
+
+    def get_series_categories(self) -> list[dict]:
+        return self._list("get_series_categories")
+
+    def get_series(self, category_id: str | None = None) -> list[dict]:
+        return self._list("get_series", category_id=category_id)
+
+    def get_series_info(self, series_id: str | int) -> dict:
+        return self._call("get_series_info", series_id=series_id) or {}
+
+    def get_vod_info(self, vod_id: str | int) -> dict:
+        return self._call("get_vod_info", vod_id=vod_id) or {}
+
+    # -- URLs --------------------------------------------------------------- #
+
+    def _creds(self) -> str:
+        q = urllib.parse.quote
+        return f"{q(self.username, safe='')}/{q(self.password, safe='')}"
+
+    def live_url(self, stream_id: str | int, output: str | None = None) -> str:
+        return f"{self.base}/live/{self._creds()}/{stream_id}.{output or self.output}"
+
+    def vod_url(self, stream_id: str | int, container_extension: str = "mp4") -> str:
+        return f"{self.base}/movie/{self._creds()}/{stream_id}.{container_extension or 'mp4'}"
+
+    def episode_url(self, episode_id: str | int, container_extension: str = "mp4") -> str:
+        return f"{self.base}/series/{self._creds()}/{episode_id}.{container_extension or 'mp4'}"
+
+    def catchup_url(self, stream_id: str | int, start_ts: int, duration_min: int) -> str:
+        """Timeshift URL. Start time is in the panel's local time; most panels use UTC."""
+        start = datetime.fromtimestamp(start_ts, tz=timezone.utc).strftime("%Y-%m-%d:%H-%M")
+        return f"{self.base}/timeshift/{self._creds()}/{int(duration_min)}/{start}/{stream_id}.ts"
+
+    def epg_url(self) -> str:
+        q = urllib.parse.urlencode({"username": self.username, "password": self.password})
+        return f"{self.base}/xmltv.php?{q}"
+
+
+def client_for(playlist) -> XtreamClient | None:
+    """An :class:`XtreamClient` for an Xtream playlist row (``None`` for M3U)."""
+    if playlist is None or playlist["type"] != "xtream":
+        return None
+    return XtreamClient(playlist["url"], playlist["username"] or "", playlist["password"] or "")
+
+
+# Xtream-style live URLs as they appear in get.php M3U exports:
+#   http://host:port/live/user/pass/123.ts   or   http://host:port/user/pass/123
+_XTREAM_LIVE_RE = re.compile(r"^(https?://[^/]+)/(?:live/)?([^/]+)/([^/]+)/(\d+)(?:\.\w+)?$", re.I)
+
+
+def catchup_url_for(playlist, channel, start_ts: int, end_ts: int) -> str | None:
+    """Timeshift URL for a past programme, or ``None`` if the channel can't do catch-up.
+
+    Xtream playlists use their stored credentials; M3U playlists work when the
+    stream URL is an Xtream-style ``/live/user/pass/id`` link.
+    """
+    if channel is None or not channel["catchup_days"]:
+        return None
+    duration_min = max(1, -(-(end_ts - start_ts) // 60))   # ceil
+    client = client_for(playlist)
+    if client is not None:
+        return client.catchup_url(channel["external_id"], start_ts, duration_min)
+    m = _XTREAM_LIVE_RE.match(channel["stream_url"] or "")
+    if not m:
+        return None
+    base, user, pw, sid = m.groups()
+    c = XtreamClient(base, urllib.parse.unquote(user), urllib.parse.unquote(pw))
+    return c.catchup_url(sid, start_ts, duration_min)
+
+
+def _int(v, default: int = 0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def import_xtream(conn, playlist_id: int, client: XtreamClient,
+                  include_vod: bool = True, include_series: bool = True) -> dict[str, int]:
+    """Fetch everything from an Xtream panel and sync it into the DB in one transaction."""
+    # Network first, so the write transaction stays short.
+    live_cats, live = client.get_live_categories(), client.get_live_streams()
+    vod_cats, vod = (client.get_vod_categories(), client.get_vod_streams()) if include_vod else ([], [])
+    ser_cats, series = (client.get_series_categories(), client.get_series()) if include_series else ([], [])
+
+    def cats(rows):
+        return [(str(c.get("category_id")), c.get("category_name") or "Unnamed") for c in rows]
+
+    counts = {}
+    with db.transaction(conn):
+        cat_map = db.sync_categories(conn, playlist_id, "live", cats(live_cats))
+        counts["live"] = db.sync_channels(conn, playlist_id, "live", [
+            {
+                "external_id": str(s.get("stream_id")),
+                "category_id": cat_map.get(str(s.get("category_id"))),
+                "name": s.get("name") or "",
+                "stream_url": client.live_url(s.get("stream_id")),
+                "logo_url": s.get("stream_icon") or None,
+                "epg_channel_id": s.get("epg_channel_id") or None,
+                "catchup_days": _int(s.get("tv_archive_duration")) if _int(s.get("tv_archive")) else 0,
+            }
+            for s in live if s.get("stream_id") is not None
+        ])
+        if include_vod:
+            cat_map = db.sync_categories(conn, playlist_id, "vod", cats(vod_cats))
+            counts["vod"] = db.sync_channels(conn, playlist_id, "vod", [
+                {
+                    "external_id": str(s.get("stream_id")),
+                    "category_id": cat_map.get(str(s.get("category_id"))),
+                    "name": s.get("name") or "",
+                    "stream_url": client.vod_url(s.get("stream_id"), s.get("container_extension")),
+                    "logo_url": s.get("stream_icon") or None,
+                }
+                for s in vod if s.get("stream_id") is not None
+            ])
+        if include_series:
+            cat_map = db.sync_categories(conn, playlist_id, "series", cats(ser_cats))
+            counts["series"] = db.sync_channels(conn, playlist_id, "series", [
+                {
+                    "external_id": str(s.get("series_id")),
+                    "category_id": cat_map.get(str(s.get("category_id"))),
+                    "name": s.get("name") or "",
+                    "stream_url": None,  # episodes resolved on demand via get_series_info
+                    "logo_url": s.get("cover") or None,
+                }
+                for s in series if s.get("series_id") is not None
+            ])
+        db.touch_playlist(conn, playlist_id, client.epg_url())
+    return counts
+
+
+# --------------------------------------------------------------------------- #
+# M3U
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class M3UEntry:
+    name: str
+    url: str
+    tvg_id: str | None = None
+    tvg_name: str | None = None
+    tvg_logo: str | None = None
+    group_title: str | None = None
+    catchup_days: int = 0
+    attrs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class M3UPlaylist:
+    entries: list[M3UEntry]
+    epg_url: str | None = None
+    header_attrs: dict[str, str] = field(default_factory=dict)
+
+
+_ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,"]+))')
+
+
+def _parse_attrs(s: str) -> dict[str, str]:
+    return {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+            for m in _ATTR_RE.finditer(s)}
+
+
+def _split_extinf(line: str) -> tuple[str, str]:
+    """Split ``#EXTINF:-1 a="x,y" b="z",Title`` into (attr part, title) at the first unquoted comma."""
+    body = line[len("#EXTINF:"):]
+    quote = None
+    for i, ch in enumerate(body):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == ",":
+            return body[:i], body[i + 1:].strip()
+    return body, ""
+
+
+def parse_m3u(text: str) -> M3UPlaylist:
+    """Parse ``#EXTM3U`` playlist text."""
+    if text.startswith("﻿"):
+        text = text[1:]
+    entries: list[M3UEntry] = []
+    header: dict[str, str] = {}
+    pending: M3UEntry | None = None
+    pending_group: str | None = None  # from #EXTGRP
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("#EXTM3U"):
+            header.update(_parse_attrs(line[7:]))
+        elif upper.startswith("#EXTINF:"):
+            attr_part, title = _split_extinf(line)
+            attrs = _parse_attrs(attr_part)
+            catchup = attrs.get("catchup-days") or attrs.get("catchup_days") or attrs.get("tvg-rec")
+            pending = M3UEntry(
+                name=title or attrs.get("tvg-name") or "",
+                url="",
+                tvg_id=attrs.get("tvg-id") or None,
+                tvg_name=attrs.get("tvg-name") or None,
+                tvg_logo=attrs.get("tvg-logo") or None,
+                group_title=attrs.get("group-title") or None,
+                catchup_days=_int(catchup),
+                attrs=attrs,
+            )
+            pending_group = None
+        elif upper.startswith("#EXTGRP:"):
+            pending_group = line[8:].strip() or None
+        elif line.startswith("#"):
+            continue  # #EXTVLCOPT, #KODIPROP, comments ...
+        else:
+            entry = pending or M3UEntry(name=line, url="")
+            entry.url = line
+            if not entry.group_title and pending_group:
+                entry.group_title = pending_group
+            if not entry.name:
+                entry.name = entry.tvg_name or line
+            entries.append(entry)
+            pending, pending_group = None, None
+
+    epg = header.get("url-tvg") or header.get("x-tvg-url") or header.get("tvg-url")
+    if epg:
+        epg = epg.split(",")[0].strip() or None  # some lists give several comma-separated guides
+    return M3UPlaylist(entries=entries, epg_url=epg, header_attrs=header)
+
+
+def load_m3u(source: str) -> M3UPlaylist:
+    """Parse an M3U from a URL or a local path."""
+    if re.match(r"^https?://", source, re.I):
+        return parse_m3u(http_get_text(source))
+    with open(source, "rb") as f:
+        raw = f.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return parse_m3u(raw.decode("utf-8", errors="replace"))
+
+
+def import_m3u(conn, playlist_id: int, playlist: M3UPlaylist) -> int:
+    """Sync parsed M3U entries into the DB (as live channels) in one transaction."""
+    groups: dict[str, None] = {}
+    for e in playlist.entries:
+        groups.setdefault(e.group_title or "Uncategorized", None)
+    with db.transaction(conn):
+        cat_map = db.sync_categories(conn, playlist_id, "live", [(g, g) for g in groups])
+        n = db.sync_channels(conn, playlist_id, "live", [
+            {
+                # The stream URL is the only stable identity M3U offers; tvg-id is
+                # often blank or shared between SD/HD variants.
+                "external_id": e.url,
+                "category_id": cat_map[e.group_title or "Uncategorized"],
+                "name": e.name,
+                "stream_url": e.url,
+                "logo_url": e.tvg_logo,
+                "epg_channel_id": e.tvg_id,
+                "catchup_days": e.catchup_days,
+            }
+            for e in playlist.entries
+        ])
+        db.touch_playlist(conn, playlist_id, playlist.epg_url)
+    return n
+
+
+# --------------------------------------------------------------------------- #
+# XMLTV (streaming)
+# --------------------------------------------------------------------------- #
+
+_TZ_RE = re.compile(r"([+-])(\d{2}):?(\d{2})$")
+
+
+def parse_xmltv_time(value: str | None) -> int | None:
+    """``20231001120000 +0100`` -> unix timestamp. Missing offset means UTC."""
+    if not value:
+        return None
+    value = value.strip()
+    digits = re.match(r"\d+", value)
+    if not digits or len(digits.group()) < 8:
+        return None
+    d = digits.group().ljust(14, "0")[:14]
+    try:
+        dt = datetime(int(d[0:4]), int(d[4:6]), int(d[6:8]),
+                      int(d[8:10]), int(d[10:12]), int(d[12:14]), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    m = _TZ_RE.search(value)
+    if m:
+        offset = timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
+        dt = dt - offset if m.group(1) == "+" else dt + offset
+    return int(dt.timestamp())
+
+
+def _open_xmltv(source: str | os.PathLike | IO[bytes]) -> tuple[IO[bytes], list]:
+    """Return a binary stream for a path/URL/file object, transparently gunzipping."""
+    closers: list = []
+    if hasattr(source, "read"):
+        raw = source
+    elif isinstance(source, str) and re.match(r"^https?://", source, re.I):
+        raw = http_open(source, timeout=120)
+        closers.append(raw)
+    else:
+        raw = open(source, "rb")
+        closers.append(raw)
+    buffered = raw if hasattr(raw, "peek") else io.BufferedReader(raw)  # type: ignore[arg-type]
+    if buffered.peek(2)[:2] == b"\x1f\x8b":  # sniff magic, not extension
+        stream = gzip.GzipFile(fileobj=buffered)
+        closers.insert(0, stream)
+        return stream, closers
+    return buffered, closers
+
+
+def iter_xmltv(source: str | os.PathLike | IO[bytes]):
+    """Yield ``(channel_epg_id, title, description, start_ts, end_ts)`` one programme at a time.
+
+    Uses ``iterparse`` and clears each element after use, so memory stays flat
+    regardless of guide size.
+    """
+    stream, closers = _open_xmltv(source)
+    try:
+        context = ET.iterparse(stream, events=("start", "end"))
+        _, root = next(context)
+        for event, elem in context:
+            if event != "end":
+                continue
+            if elem.tag == "programme":
+                ch = elem.get("channel")
+                start = parse_xmltv_time(elem.get("start"))
+                stop = parse_xmltv_time(elem.get("stop"))
+                title = elem.findtext("title")
+                if ch and start is not None and title:
+                    if stop is None or stop <= start:
+                        stop = start + 1800  # unknown/invalid stop: assume 30 min
+                    desc = elem.findtext("desc")
+                    yield ch, title.strip(), (desc.strip() or None) if desc else None, start, stop
+                root.clear()
+            elif elem.tag == "channel":
+                root.clear()
+    finally:
+        for c in closers:
+            c.close()
+
+
+def import_xmltv(conn, source: str | os.PathLike | IO[bytes], batch_size: int = 5000,
+                 channel_ids: set[str] | None = None, prune_before: int | None = None) -> int:
+    """Stream an XMLTV guide (``.xml``/``.xml.gz``, path or URL) into ``epg_programs``.
+
+    All batches go into a single transaction, so readers see either the old or the
+    new guide. ``channel_ids`` optionally restricts import to known channels;
+    programmes ending before ``prune_before`` (default: now - 1 day) are skipped and
+    old ones deleted. Returns the number of programmes written.
+    """
+    cutoff = int(time.time()) - 86400 if prune_before is None else prune_before
+    count = 0
+    batch: list[tuple] = []
+    # Parse before BEGIN would require buffering everything; instead hold one
+    # write transaction while streaming. WAL keeps readers unblocked.
+    with db.transaction(conn):
+        db.prune_programs(conn, cutoff)
+        for row in iter_xmltv(source):
+            if row[4] < cutoff or (channel_ids is not None and row[0] not in channel_ids):
+                continue
+            batch.append(row)
+            if len(batch) >= batch_size:
+                db.insert_programs(conn, batch)
+                count += len(batch)
+                batch.clear()
+        if batch:
+            db.insert_programs(conn, batch)
+            count += len(batch)
+    return count
