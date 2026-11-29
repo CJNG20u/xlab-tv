@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xlab-tv
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Native Linux 10-foot TV IPTV player
 License:        Proprietary
@@ -27,6 +27,7 @@ Requires:       python3-lxml
 Requires:       python3-pip
 Requires:       libcec
 Requires:       hicolor-icon-theme
+Requires:       polkit
 
 %description
 xlab-tv is a GTK4/libadwaita IPTV player designed for the living room:
@@ -49,6 +50,7 @@ python3 -m pip install --no-deps --no-index --no-compile --disable-pip-version-c
 rm -rf %{buildroot}%{_datadir}/%{name}/vendor/bin
 
 install -Dm0755 packaging/xlab-tv %{buildroot}%{_bindir}/xlab-tv
+install -Dm0755 packaging/xlab-tv-setup-codecs %{buildroot}%{_bindir}/xlab-tv-setup-codecs
 install -Dm0644 packaging/%{appid}.desktop %{buildroot}%{_datadir}/applications/%{appid}.desktop
 install -Dm0644 packaging/%{appid}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
@@ -69,11 +71,15 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 
 %files
 %{_bindir}/xlab-tv
+%{_bindir}/xlab-tv-setup-codecs
 %{_datadir}/%{name}/
 %{_datadir}/applications/%{appid}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.4-1
+- Offer to install missing H.264/HEVC codecs (xlab-tv-setup-codecs)
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.3-1
 - Use GSK_RENDERER=gl (ngl was renamed in GTK 4.18)
 

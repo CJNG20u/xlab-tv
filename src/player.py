@@ -11,6 +11,7 @@ import ctypes
 import ctypes.util
 import logging
 import os
+import re
 
 import gi
 
@@ -64,6 +65,8 @@ class Player(Gtk.GLArea):
         "playback-started": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "playback-error": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
         "eof": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        # A stream's codec has no working decoder (e.g. H.264 on Fedora's ffmpeg-free).
+        "codec-missing": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
     }
 
     def __init__(self):
@@ -180,8 +183,12 @@ class Player(Gtk.GLArea):
         if idle:
             GLib.idle_add(self._queue_frame)  # clear last frame
 
-    @staticmethod
-    def _on_mpv_log(level, prefix, text):
+    _DECODER_FAIL = re.compile(r"Failed to initialize a decoder for codec '([^']+)'")
+
+    def _on_mpv_log(self, level, prefix, text):
+        m = self._DECODER_FAIL.search(text)
+        if m:
+            GLib.idle_add(self._emit, "codec-missing", m.group(1))
         log.log(logging.ERROR if level in ("fatal", "error") else logging.WARNING,
                 "mpv[%s] %s", prefix, text.rstrip())
 

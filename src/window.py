@@ -24,6 +24,9 @@ back on the owning layer if anything ever moves it elsewhere.
 from __future__ import annotations
 
 import logging
+import os
+import shutil
+import subprocess
 import threading
 import time
 
@@ -135,9 +138,91 @@ class XlabWindow(Adw.ApplicationWindow):
         self.player.connect("playback-started", self._on_playback_started)
         self.player.connect("playback-error", self._on_playback_error)
         self.player.connect("eof", self._on_eof)
+        self.player.connect("codec-missing", lambda _p, codec: self.offer_codec_install(codec))
+        self._codec_prompted = False
         self.connect("close-request", self._on_close)
         self.connect("notify::focus-widget", self._on_focus_moved)
         GLib.idle_add(self._auto_tune)
+        GLib.timeout_add_seconds(2, self._check_codecs_at_start)
+
+    # -- Codecs ------------------------------------------------------------- #
+
+    SETUP_CODECS = "/usr/bin/xlab-tv-setup-codecs"
+
+    @staticmethod
+    def _has_restricted_codecs() -> bool:
+        """False on Fedora when only ffmpeg-free (no H.264/HEVC decoders) is installed."""
+        if not shutil.which("rpm"):
+            return True
+        def installed(pkg):
+            return subprocess.run(["rpm", "-q", pkg], capture_output=True).returncode == 0
+        if installed("libavcodec-free") and not installed("libavcodec-freeworld"):
+            return False
+        return True
+
+    def _check_codecs_at_start(self):
+        try:
+            if not self._has_restricted_codecs():
+                self.offer_codec_install("h264")
+        except OSError:
+            pass
+        return GLib.SOURCE_REMOVE
+
+    def offer_codec_install(self, codec: str):
+        if self._codec_prompted or not os.path.exists(self.SETUP_CODECS):
+            if not os.path.exists(self.SETUP_CODECS):
+                self.toast(f"No decoder for {codec} — install full FFmpeg (RPM Fusion)", 6)
+            return
+        self._codec_prompted = True
+        dlg = Adw.AlertDialog(
+            heading="Video codecs missing",
+            body=(f"This system can't decode {codec.upper()} video, so channels play sound "
+                  "with a black screen. Install the full FFmpeg and GPU drivers from RPM Fusion? "
+                  "You'll be asked for your password."))
+        dlg.add_response("later", "Not now")
+        dlg.add_response("install", "Install codecs")
+        dlg.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("install")
+        dlg.set_close_response("later")
+        dlg.connect("response", lambda _d, r: r == "install" and self._run_codec_setup())
+        dlg.present(self)
+
+    def _run_codec_setup(self):
+        self.toast("Installing codecs… this can take a few minutes", 5)
+        try:
+            proc = Gio.Subprocess.new(["pkexec", self.SETUP_CODECS],
+                                      Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            self.toast(f"Couldn't start codec install: {e.message}", 6)
+            return
+
+        def finished(p, res):
+            try:
+                _out, err = p.communicate_utf8_finish(res)
+            except GLib.Error as e:
+                self.toast(f"Codec install failed: {e.message}", 6)
+                return
+            if p.get_exit_status() != 0:
+                last = (err or "").strip().splitlines()[-1:] or ["cancelled"]
+                self.toast(f"Codec install failed: {last[0]}", 6)
+                return
+            dlg = Adw.AlertDialog(heading="Codecs installed",
+                                  body="Restart xlab-tv to use them.")
+            dlg.add_response("later", "Later")
+            dlg.add_response("restart", "Restart now")
+            dlg.set_response_appearance("restart", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("restart")
+            dlg.set_close_response("later")
+            dlg.connect("response", lambda _d, r: r == "restart" and self._restart())
+            dlg.present(self)
+
+        proc.communicate_utf8_async(None, None, finished)
+
+    def _restart(self):
+        launcher = shutil.which("xlab-tv")
+        if launcher:
+            self._on_close()
+            os.execv(launcher, [launcher])
 
     # -- UI construction ---------------------------------------------------- #
 
