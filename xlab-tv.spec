@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xlab-tv
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Native Linux 10-foot TV IPTV player
 License:        Proprietary
@@ -74,6 +74,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.3-1
+- Use GSK_RENDERER=gl (ngl was renamed in GTK 4.18)
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.2-1
 - Fix black video with sound: use GTK GL renderer and copy-back hwdec
 
