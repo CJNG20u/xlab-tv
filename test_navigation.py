@@ -134,6 +134,12 @@ def build_db(path: str, base: str):
                      "needs gtk4-broadwayd and ffmpeg")
 class NavigationTest(unittest.TestCase):
     def test_remote_only_navigation(self):
+        self._run_driver("--drive", "150")
+
+    def test_dialog_back(self):
+        self._run_driver("--drive-dialogs", "5")
+
+    def _run_driver(self, mode, clip_duration):
         tmp = tempfile.mkdtemp(prefix="xlab-nav-")
         clip = os.path.join(tmp, "clip.ts")
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25",
@@ -145,15 +151,15 @@ class NavigationTest(unittest.TestCase):
         base = f"http://127.0.0.1:{server.server_address[1]}"
         build_db(os.path.join(tmp, "tv.db"), base)
 
-        broadway = subprocess.Popen(["gtk4-broadwayd", BROADWAY_DISPLAY],
+        env = dict(os.environ, GDK_BACKEND="broadway", BROADWAY_DISPLAY=BROADWAY_DISPLAY,
+                   XDG_RUNTIME_DIR=tmp, XDG_CACHE_HOME=os.path.join(tmp, "cache"),
+                   XLAB_TEST_DB=os.path.join(tmp, "tv.db"), XLAB_TEST_BASE=base)
+        broadway = subprocess.Popen(["gtk4-broadwayd", BROADWAY_DISPLAY], env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             time.sleep(0.5)
-            env = dict(os.environ, GDK_BACKEND="broadway", BROADWAY_DISPLAY=BROADWAY_DISPLAY,
-                       XDG_CACHE_HOME=os.path.join(tmp, "cache"), XLAB_TEST_DB=os.path.join(tmp, "tv.db"),
-                       XLAB_TEST_BASE=base)
             # The GTK part runs in a child so the backend and app state are fresh.
-            proc = subprocess.run([sys.executable, __file__, "--drive"], env=env, cwd=HERE,
+            proc = subprocess.run([sys.executable, __file__, mode], env=env, cwd=HERE,
                                   capture_output=True, text=True, timeout=240)
         finally:
             broadway.terminate()
@@ -164,6 +170,7 @@ class NavigationTest(unittest.TestCase):
         report = [line for line in proc.stdout.splitlines() if line.startswith(("STEP", "FAIL", "PASS"))]
         print("\n".join(report))
         self.assertEqual(proc.returncode, 0, out[-6000:])
+        self.assertIn("PASS", report, out[-6000:])
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -171,7 +178,7 @@ class NavigationTest(unittest.TestCase):
 # Driver (runs inside the child process)
 # --------------------------------------------------------------------------- #
 
-def drive() -> int:
+def drive(dialogs_only=False) -> int:
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
@@ -180,6 +187,7 @@ def drive() -> int:
 
     from src import db
     from src.overlays.common import contains
+    from src.remote_input import CecListener
     from src.window import XlabWindow, install_css
 
     shots = os.environ.get("XLAB_SHOTS")
@@ -211,10 +219,14 @@ def drive() -> int:
                 check(contains(owner, focus),
                       f"focus {type(focus).__name__ if focus else None} outside {type(owner).__name__}")
 
-        def press(name, claim=True):
+        def press(name, claim=True, state=Gdk.ModifierType(0), widget=None):
             kv = Gdk.keyval_from_name(name)
-            handled = remote._on_key_pressed(Ctl, kv, 0, Gdk.ModifierType(0))
-            remote._on_key_released(Ctl, kv, 0, Gdk.ModifierType(0))
+            controller = remote.back_controller if widget is None else next(
+                c for c in widget.observe_controllers() if c.get_name() == "remote-back")
+            handled = controller.emit("key-pressed", kv, 0, state)
+            if not handled:
+                handled = remote._on_key_pressed(Ctl, kv, 0, state)
+            remote._on_key_released(Ctl, kv, 0, state)
             if claim:
                 check(handled, f"{name} not claimed (would fall back to GTK traversal)")
             return handled
@@ -222,6 +234,11 @@ def drive() -> int:
         def ok():
             remote.ok_pressed("kbd", Ctl.get_current_event_time())
             remote.ok_released("kbd")
+
+        def descendants(widget):
+            for child in widget:
+                yield child
+                yield from descendants(child)
 
         def shot(name):
             if not shots:
@@ -245,6 +262,66 @@ def drive() -> int:
 
         g = win.guide
         v = win.vod
+
+        def dialog_script():
+            yield 1500
+            step("auto-tune")
+            check(win.mode == "live" and win.current["name"] == "Alpha", f"mode={win.mode}")
+
+            step("Playlist Manager: Backspace edits, and BACK dismisses the dropdown first")
+            win.open_playlist_manager(); yield 200
+            playlist = win.top_dialog()
+            playlist.name_row.grab_focus()
+            playlist.name_row.set_text("Test")
+            check(not press("BackSpace", claim=False), "Backspace was intercepted in the playlist entry")
+            playlist.name_row.set_text("")
+            check(not press("BackSpace", claim=False), "Backspace dismissed an empty text entry")
+            check(not press("Escape", claim=False, state=Gdk.ModifierType.CONTROL_MASK),
+                  "modified Escape was intercepted")
+            check(win.top_dialog() is playlist, "editing dismissed Playlist Manager")
+
+            cec = CecListener(remote)
+            playlist.type_row.activate(); yield 200
+            popover = next(w for w in descendants(playlist.type_row) if isinstance(w, Gtk.Popover))
+            check(popover.get_mapped(), "playlist type dropdown did not open")
+            playlist.name_row.grab_focus()
+            check(popover.get_mapped() and not contains(popover, win.get_focus()),
+                  "expected an open dropdown with focus elsewhere")
+            cec._handle("pressed", "exit"); yield 200
+            check(not popover.get_mapped() and win.top_dialog() is playlist,
+                  "CEC BACK did not dismiss just the dropdown")
+            playlist.type_row.activate(); yield 200
+            check(popover.get_mapped(), "playlist type dropdown did not reopen")
+            press("Escape", widget=popover); yield 200
+            check(not popover.get_mapped() and win.top_dialog() is playlist,
+                  "keyboard Escape did not dismiss just the dropdown")
+
+            step("HID BACK dismisses only the top dialog")
+            prompt = Adw.AlertDialog(heading="Confirm", close_response="cancel")
+            prompt.add_response("cancel", "Cancel")
+            win.show_dialog(prompt); yield 200
+            press("XF86Back", widget=prompt); yield 200
+            check(win.top_dialog() is playlist, "remote BACK did not return to Playlist Manager")
+            press("XF86Close"); yield 200
+            check(win.top_dialog() is None, "remote EXIT did not dismiss Playlist Manager")
+
+            step("CEC BACK dismisses Recordings and Backspace works outside text")
+            win.open_recordings(); yield 200
+            check(win.top_dialog() is not None, "Recordings did not open")
+            cec._handle("pressed", "exit")
+            cec._handle("released", "exit"); yield 200
+            check(win.top_dialog() is None, "CEC BACK did not dismiss Recordings")
+            win.open_recordings(); yield 200
+            press("BackSpace"); yield 200
+            check(win.top_dialog() is None, "Backspace did not dismiss Recordings")
+            check(not getattr(win, "_back_at", 0) and win.mode == "live", "dialog BACK reached live TV")
+
+            step("Two BACK presses exit full-screen live TV")
+            win.banner.hide()
+            press("Escape")
+            check(win.get_visible() and getattr(win, "_back_at", 0), "first BACK did not arm exit")
+            press("Escape")
+            check(not win.get_visible(), "second BACK did not close the window")
 
         def script():
             yield 1500
@@ -546,15 +623,19 @@ def drive() -> int:
             press("Escape"); yield 400
             check(not g.is_open() and win.mode == "live", "guide still open")
             focus_ok()
+
             print("PASS" if not failures else f"FAIL {len(failures)} problem(s)", flush=True)
             app.quit()
 
-        gen = script()
+        gen = dialog_script() if dialogs_only else script()
 
         def tick():
             try:
                 delay = next(gen)
             except StopIteration:
+                if dialogs_only:
+                    print("PASS" if not failures else f"FAIL {len(failures)} problem(s)", flush=True)
+                    app.quit()
                 return GLib.SOURCE_REMOVE
             except Exception as e:  # a crash in the script is a failure, not a hang
                 import traceback
@@ -595,5 +676,5 @@ def drive() -> int:
     return 1 if failures else 0
 
 
-if __name__ == "__main__" and "--drive" in sys.argv:
-    sys.exit(drive())
+if __name__ == "__main__" and ("--drive" in sys.argv or "--drive-dialogs" in sys.argv):
+    sys.exit(drive(dialogs_only="--drive-dialogs" in sys.argv))

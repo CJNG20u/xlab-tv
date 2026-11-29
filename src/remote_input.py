@@ -20,7 +20,7 @@ import re
 import shutil
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import gi
 
@@ -66,6 +66,10 @@ def _keyvals(*names: str) -> list[int]:
 
 
 OK_KEYS = set(_keyvals("Return", "KP_Enter", "Select", "ISO_Enter", "XF86Select"))
+# Linux HID remotes can send KEY_BACK or KEY_EXIT, translated by XKB to
+# XF86Back or XF86Close. Use GDK's constants for these keysyms.
+BACK_KEYS = {Gdk.KEY_Escape, Gdk.KEY_Back, Gdk.KEY_Close, Gdk.KEY_BackSpace}
+SHORTCUT_MODIFIERS = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK
 
 KEYMAP: dict[int, Action] = {}
 for _action, _names in {
@@ -73,7 +77,6 @@ for _action, _names in {
     Action.DPAD_DOWN: ("Down", "KP_Down"),
     Action.DPAD_LEFT: ("Left", "KP_Left"),
     Action.DPAD_RIGHT: ("Right", "KP_Right"),
-    Action.BACK: ("Escape", "BackSpace", "XF86Back"),
     Action.CH_UP: ("Page_Up", "KP_Page_Up", "XF86ChannelUp"),
     Action.CH_DOWN: ("Page_Down", "KP_Page_Down", "XF86ChannelDown"),
     Action.INFO: ("i", "I", "XF86Info", "Menu"),
@@ -94,14 +97,27 @@ for _d in range(10):
     for _kv in _keyvals(str(_d), f"KP_{_d}"):
         DIGIT_KEYS[_kv] = _d
 
-# BACK keys that leave a text field too (closing its pop-up): Escape and remote "Back".
-BACK_ALWAYS = set(_keyvals("Escape", "XF86Back"))
-
 # Keys that mean something to a focused text entry: leave those alone there.
 TEXT_SAFE_ACTIONS = {Action.DPAD_UP, Action.DPAD_DOWN, Action.CH_UP, Action.CH_DOWN,
                      Action.VOLUME_UP, Action.VOLUME_DOWN, Action.MUTE}
 
 Handler = Callable[[Action, int | None], bool]
+
+
+def _is_text_focus(widget: Gtk.Widget | None) -> bool:
+    while widget is not None:
+        if isinstance(widget, (Gtk.Editable, Gtk.TextView)):
+            return True
+        widget = widget.get_parent()
+    return False
+
+
+def iter_popovers(widget: Gtk.Widget) -> Iterator[Gtk.Popover]:
+    """Yield nested popovers before their parents."""
+    for child in widget:
+        yield from iter_popovers(child)
+    if isinstance(widget, Gtk.Popover):
+        yield widget
 
 
 class RemoteInput:
@@ -122,6 +138,7 @@ class RemoteInput:
         ctl.connect("key-pressed", self._on_key_pressed)
         ctl.connect("key-released", self._on_key_released)
         window.add_controller(ctl)
+        self.back_controller = self.attach_back_controller(window)
         # If focus leaves mid-press the release never arrives: don't leave OK stuck.
         window.connect("notify::is-active", lambda w, _p: w.is_active() or self._reset_ok())
 
@@ -139,29 +156,29 @@ class RemoteInput:
             log.exception("action handler failed for %s", action)
             return True
 
-    def _back_closes(self, keyval) -> bool:
-        """BACK pressed while typing: Escape / remote Back always closes the pop-up;
-        Backspace only once the field is empty (otherwise it deletes a character)."""
-        if keyval in BACK_ALWAYS:
-            return True
-        w = self.window.get_focus()
-        return isinstance(w, Gtk.Text) and not w.get_text()
+    def attach_back_controller(self, widget: Gtk.Widget) -> Gtk.EventControllerKey:
+        ctl = Gtk.EventControllerKey()
+        ctl.set_name("remote-back")
+        ctl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ctl.connect("key-pressed", lambda c, kv, _kc, st: self._handle_back_key(kv, st, c.get_widget().get_root()))
+        widget.add_controller(ctl)
+        return ctl
 
-    def _focus_is_text(self) -> bool:
-        w = self.window.get_focus()
-        while w is not None:
-            if isinstance(w, (Gtk.Text, Gtk.TextView)):
-                return True
-            w = w.get_parent()
-        return False
+    def _handle_back_key(self, keyval: int, state: Gdk.ModifierType, root: Gtk.Root | None) -> bool:
+        """Route keyboard and HID BACK from either the window or a dialog root."""
+        if keyval not in BACK_KEYS or state & SHORTCUT_MODIFIERS:
+            return False
+        if keyval == Gdk.KEY_BackSpace and _is_text_focus(root.get_focus() if root else None):
+            return False
+        return self._dispatch(Action.BACK)
 
     # -- keyboard / HID remotes --------------------------------------------- #
 
     def _on_key_pressed(self, _ctl, keyval, _keycode, state):
         # Leave real shortcuts (Ctrl+P, Ctrl+Q, Alt+…) to the application.
-        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK):
+        if state & SHORTCUT_MODIFIERS:
             return False
-        in_text = self._focus_is_text()
+        in_text = _is_text_focus(self.window.get_focus())
         log.debug("key-press %s state=%s", Gdk.keyval_name(keyval), int(state))
 
         if keyval in OK_KEYS:
@@ -178,11 +195,8 @@ class RemoteInput:
         action = KEYMAP.get(keyval)
         if action is None:
             return False
-        if action is Action.BACK and in_text and self._back_closes(keyval):
-            return self._dispatch(action)
         if in_text and action not in TEXT_SAFE_ACTIONS:
-            # Typing 'i', 's', space, backspace… into a search/URL field.
-            # Escape still falls through to GTK, which closes the dialog.
+            # Typing 'i', 's', space… into a search/URL field.
             return False
         return self._dispatch(action)
 

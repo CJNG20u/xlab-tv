@@ -21,6 +21,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from .. import db, theme  # noqa: E402
 from ..overlays.common import contains, label, set_layer_focusable  # noqa: E402
 from ..recorder import default_dir as default_record_dir  # noqa: E402
+from ..remote_input import iter_popovers  # noqa: E402
 
 HWDEC_CHOICES = (("auto-copy-safe", "Hardware (safe)"), ("auto-safe", "Hardware (direct)"),
                  ("no", "Software"))
@@ -185,6 +186,8 @@ class SettingsPanel(Gtk.Revealer):
         row.set_selected(values.index(current) if current in values else 0)
         row.connect("notify::selected", lambda r, _p: on_change(values[r.get_selected()]))
         group.add(row)
+        for popover in iter_popovers(row):
+            self.win.remote.attach_back_controller(popover)
         return row
 
     def _button(self, group, title, subtitle, cb):

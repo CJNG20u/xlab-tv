@@ -49,7 +49,7 @@ from .display import FrameRateMatcher  # noqa: E402
 from .player import Player  # noqa: E402
 from .recorder import Recorder  # noqa: E402
 from .recorder import default_dir as default_record_dir  # noqa: E402
-from .remote_input import Action, RemoteInput  # noqa: E402
+from .remote_input import Action, RemoteInput, iter_popovers  # noqa: E402
 from .views import CSS as VIEWS_CSS  # noqa: E402
 from .views.common import PIP_RECT, fmt_clock  # noqa: E402
 from .views.epg_grid import EpgGrid  # noqa: E402
@@ -141,6 +141,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self.current_number = 0
         self.prev: tuple[int, object] | None = None   # (channel id, category key) for recall
         self._focus_check = 0
+        self._dialogs: list[Adw.Dialog] = []
         self.mode: str | None = None     # live | catchup | vod (None: nothing played yet)
         self.media: PlayRequest | None = None   # what plays in vod/catchup mode
         self._play_failed = False
@@ -1732,6 +1733,8 @@ class XlabWindow(Adw.ApplicationWindow):
         focus = self.get_focus()
         if isinstance(owner, Adw.Dialog):
             # Dialogs use GTK's own arrow navigation; just make sure something in them is focused.
+            root = owner.get_root()
+            focus = root.get_focus() if root else None
             if not contains(owner, focus):
                 owner.child_focus(Gtk.DirectionType.TAB_FORWARD)
             return GLib.SOURCE_REMOVE
@@ -1869,7 +1872,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
         if self.settings_panel.is_open():
             if action is Action.BACK:
-                if not self._close_popover():
+                if not self._close_popover(self.settings_panel):
                     self.settings_panel.back()
                 return True
             if action in (Action.OK_SHORT, Action.OK_LONG):
@@ -2017,72 +2020,49 @@ class XlabWindow(Adw.ApplicationWindow):
 
     # -- pop-up windows ------------------------------------------------------- #
 
-    def show_dialog(self, dlg):
-        """Present a pop-up window so BACK always closes it.
-
-        Each one gets its own key listener (Escape / remote Back / Backspace in an
-        empty field) — if libadwaita shows it as a separate window, the main window
-        never sees those keys — and is tracked so CEC BACK can find it as well.
-        """
-        if not hasattr(self, "_dialogs"):
-            self._dialogs = []
-        ctl = Gtk.EventControllerKey()
-        ctl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        ctl.connect("key-pressed", lambda _c, kv, _kc, st: self._dialog_key(dlg, kv, st))
-        dlg.add_controller(ctl)
+    def show_dialog(self, dlg: Adw.Dialog):
+        """Track dialogs for CEC and capture keys from separate dialog roots."""
+        controllers = [self.remote.attach_back_controller(dlg)]
         self._dialogs.append(dlg)
 
-        def closed(*_):
-            if dlg in self._dialogs:
-                self._dialogs.remove(dlg)
+        def closed(_dlg):
+            dlg.disconnect(closed_id)
+            for ctl in controllers:
+                ctl.get_widget().remove_controller(ctl)
+            self._dialogs.remove(dlg)
             self._check_focus_soon()
-        dlg.connect("closed", closed)
+        closed_id = dlg.connect("closed", closed)
         dlg.present(self)
+        # libadwaita parents the dialog content during presentation. Each
+        # dropdown's native surface delivers keys to its own controllers.
+        controllers.extend(self.remote.attach_back_controller(p) for p in iter_popovers(dlg))
         log.debug("dialog opened: %s", type(dlg).__name__)
 
-    def top_dialog(self):
-        """The pop-up window on top (GTK's view, else our own list)."""
+    def top_dialog(self) -> Adw.Dialog | None:
+        """Return the active dialog, including dialogs with a separate root."""
         d = self.get_visible_dialog()
         if d is not None:
             return d
-        for d in reversed(getattr(self, "_dialogs", [])):
-            if d.get_mapped() or d.get_visible():
-                return d
-        return None
+        return next((d for d in reversed(self._dialogs) if d.get_mapped()), None)
 
-    def _dialog_key(self, dlg, keyval, state) -> bool:
-        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK):
+    def _close_popover(self, owner: Gtk.Widget) -> bool:
+        """Close a mapped drop-down owned by the active dialog or panel."""
+        # A popover may be open while focus is on its anchor or elsewhere.
+        popover = next((p for p in iter_popovers(owner) if p.get_mapped()), None)
+        if popover is None:
             return False
-        name = Gdk.keyval_name(keyval) or ""
-        focus = self.get_focus() if dlg.get_root() is self else dlg.get_root().get_focus()
-        typing = isinstance(focus, Gtk.Text)
-        if name in ("Escape", "XF86Back") or (name == "BackSpace" and (not typing or not focus.get_text())):
-            log.info("dialog BACK (%s) on %s", name, type(dlg).__name__)
-            self.close_top_dialog(dlg)
-            return True
-        return False
+        popover.popdown()
+        return True
 
-    def _close_popover(self) -> bool:
-        """Close an open drop-down list (ComboRow) holding focus; ``True`` if there was one."""
-        w = self.get_focus()
-        while w is not None:
-            if isinstance(w, Gtk.Popover):
-                w.popdown()
-                return True
-            w = w.get_parent()
-        return False
-
-    def close_top_dialog(self, dialog):
+    def close_top_dialog(self, dialog: Adw.Dialog):
         """BACK in a pop-up window: close an open drop-down first, then a sub-page,
         then the window itself (forced if it refuses)."""
-        if self._close_popover():
+        if self._close_popover(dialog):
             return
         if isinstance(dialog, Adw.PreferencesDialog) and hasattr(dialog, "pop_subpage") and dialog.pop_subpage():
             return
-        dialog.close()
-        if (self.top_dialog() is dialog or dialog.get_mapped()) and hasattr(dialog, "force_close"):
+        if not dialog.close():
             dialog.force_close()
-        self._check_focus_soon()
 
     def _activate_focus(self) -> bool:
         focus = self.get_focus()
