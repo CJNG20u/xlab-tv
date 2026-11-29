@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xstreamlab
-Version:        0.3.1
+Version:        0.3.2
 Release:        1%{?dist}
 Summary:        xStreamLab
 License:        Proprietary
@@ -88,6 +88,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.3.2-1
+- BACK closes every pop-up window (also from text fields and open drop-downs)
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.3.1-1
 - App icon: Signal screen logo
 

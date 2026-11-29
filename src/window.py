@@ -1857,7 +1857,7 @@ class XlabWindow(Adw.ApplicationWindow):
         dialog = self.get_visible_dialog()
         if dialog is not None:
             if action is Action.BACK:
-                dialog.close()
+                self.close_top_dialog(dialog)
                 return True
             entry = getattr(dialog, "pin_entry", None)
             if entry is not None and action is Action.DIGIT and digit is not None:
@@ -1869,7 +1869,8 @@ class XlabWindow(Adw.ApplicationWindow):
 
         if self.settings_panel.is_open():
             if action is Action.BACK:
-                self.settings_panel.back()
+                if not self._close_popover():
+                    self.settings_panel.back()
                 return True
             if action in (Action.OK_SHORT, Action.OK_LONG):
                 return self._activate_focus()
@@ -2013,6 +2014,28 @@ class XlabWindow(Adw.ApplicationWindow):
             case _:
                 return False
         return True
+
+    def _close_popover(self) -> bool:
+        """Close an open drop-down list (ComboRow) holding focus; ``True`` if there was one."""
+        w = self.get_focus()
+        while w is not None:
+            if isinstance(w, Gtk.Popover):
+                w.popdown()
+                return True
+            w = w.get_parent()
+        return False
+
+    def close_top_dialog(self, dialog):
+        """BACK in a pop-up window: close an open drop-down first, then a sub-page,
+        then the window itself (forced if it refuses)."""
+        if self._close_popover():
+            return
+        if isinstance(dialog, Adw.PreferencesDialog) and hasattr(dialog, "pop_subpage") and dialog.pop_subpage():
+            return
+        dialog.close()
+        if self.get_visible_dialog() is dialog and hasattr(dialog, "force_close"):
+            dialog.force_close()
+        self._check_focus_soon()
 
     def _activate_focus(self) -> bool:
         focus = self.get_focus()

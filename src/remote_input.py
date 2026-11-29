@@ -94,6 +94,9 @@ for _d in range(10):
     for _kv in _keyvals(str(_d), f"KP_{_d}"):
         DIGIT_KEYS[_kv] = _d
 
+# BACK keys that leave a text field too (closing its pop-up): Escape and remote "Back".
+BACK_ALWAYS = set(_keyvals("Escape", "XF86Back"))
+
 # Keys that mean something to a focused text entry: leave those alone there.
 TEXT_SAFE_ACTIONS = {Action.DPAD_UP, Action.DPAD_DOWN, Action.CH_UP, Action.CH_DOWN,
                      Action.VOLUME_UP, Action.VOLUME_DOWN, Action.MUTE}
@@ -136,6 +139,14 @@ class RemoteInput:
             log.exception("action handler failed for %s", action)
             return True
 
+    def _back_closes(self, keyval) -> bool:
+        """BACK pressed while typing: Escape / remote Back always closes the pop-up;
+        Backspace only once the field is empty (otherwise it deletes a character)."""
+        if keyval in BACK_ALWAYS:
+            return True
+        w = self.window.get_focus()
+        return isinstance(w, Gtk.Text) and not w.get_text()
+
     def _focus_is_text(self) -> bool:
         w = self.window.get_focus()
         while w is not None:
@@ -167,6 +178,8 @@ class RemoteInput:
         action = KEYMAP.get(keyval)
         if action is None:
             return False
+        if action is Action.BACK and in_text and self._back_closes(keyval):
+            return self._dispatch(action)
         if in_text and action not in TEXT_SAFE_ACTIONS:
             # Typing 'i', 's', space, backspace… into a search/URL field.
             # Escape still falls through to GTK, which closes the dialog.
