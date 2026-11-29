@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xstreamlab
-Version:        0.3.4
+Version:        0.3.5
 Release:        1%{?dist}
 Summary:        xStreamLab
 License:        Proprietary
@@ -88,6 +88,10 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sun Nov 29 2026 xlab <packager@xlabserver.com> - 0.3.5-1
+- Ask before exiting while recordings run; PIN lock switches flip back on a wrong PIN
+- GitHub Actions: tests on every push, RPM release on version tags
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.3.4-1
 - Route remote BACK through the active dialog and dismiss open drop-downs first
 

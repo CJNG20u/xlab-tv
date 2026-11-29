@@ -1,5 +1,5 @@
 [project]
 name = "xstreamlab"
-version = "0.3.4"
+version = "0.3.5"
 requires-python = ">=3.10"
 dependencies = []

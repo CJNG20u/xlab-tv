@@ -412,15 +412,15 @@ class SettingsPanel(Gtk.Revealer):
             self._button(g, "Lock again now", None, win.relock)
             self._button(g, "Remove PIN", "Turns every lock off", lambda: (win.remove_pin(),))
             g2 = self._group(prefs, "Lock")
-            self._combo(g2, "Settings", None, ONOFF, self._setting("lock_settings", 0),
-                        lambda v: self._guarded(lambda: self._save("lock_settings", v)))
-            self._combo(g2, "Movies & Series", None, ONOFF, self._setting("lock_vod", 0),
-                        lambda v: self._guarded(lambda: self._save("lock_vod", v)))
+            self._locked_combo(g2, "Settings", ONOFF, self._setting("lock_settings", 0),
+                               lambda v: self._save("lock_settings", v))
+            self._locked_combo(g2, "Movies & Series", ONOFF, self._setting("lock_vod", 0),
+                               lambda v: self._save("lock_vod", v))
             g3 = self._group(prefs, "Playlists")
             for pl in db.list_playlists(conn):
-                self._combo(g3, pl["name"], None, ((0, "Unlocked"), (1, "Locked")), pl["locked"],
-                            lambda v, pl=pl: self._guarded(
-                                lambda: (db.set_playlist_locked(conn, pl["id"], bool(v)), win._after_edit())))
+                self._locked_combo(g3, pl["name"], ((0, "Unlocked"), (1, "Locked")), pl["locked"],
+                                   lambda v, pl=pl: (db.set_playlist_locked(conn, pl["id"], bool(v)),
+                                                     win._after_edit()))
             g4 = self._group(prefs, "Locked groups", "Lock a group: hold OK on it in the channel list → Lock Group")
             cats = db.list_locked_categories(conn)
             for c in cats:
@@ -429,6 +429,28 @@ class SettingsPanel(Gtk.Revealer):
                                                                 win._after_edit(), self._reopen("parental"))))
             if not cats:
                 g4.add(Adw.ActionRow(title="No locked groups"))
+
+    def _locked_combo(self, group, title, choices, current, apply):
+        """A choice that needs the PIN: on a wrong PIN or Cancel it flips back."""
+        values = [c[0] for c in choices]
+        state = {"cur": current, "reverting": False}
+        row = None
+
+        def changed(v):
+            if state["reverting"]:
+                return
+
+            def ok():
+                apply(v)
+                state["cur"] = v
+
+            def revert():
+                state["reverting"] = True
+                row.set_selected(values.index(state["cur"]) if state["cur"] in values else 0)
+                state["reverting"] = False
+            self.win.require_pin(ok, "Enter PIN to change locks", on_cancel=revert)
+        row = self._combo(group, title, None, choices, current, changed)
+        return row
 
     def _guarded(self, fn):
         self.win.require_pin(fn, "Enter PIN to change locks")

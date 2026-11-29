@@ -29,23 +29,33 @@ xStreamLab is a native IPTV player for Fedora desktops and Linux home theater PC
 
 ## Install
 
-On the Fedora PC or HTPC connected to your TV, install the `.noarch.rpm` from [GitHub Releases](https://github.com/CJNG20u/xlab-tv/releases). For v0.3.4, run:
+On the Fedora PC or HTPC connected to your TV, install the latest release:
 
 ```bash
-sudo dnf install -y 'https://github.com/CJNG20u/xlab-tv/releases/download/v0.3.4/xstreamlab-0.3.4-1.fc45.noarch.rpm'
+sudo dnf install -y 'https://github.com/CJNG20u/xlab-tv/releases/latest/download/xstreamlab.noarch.rpm'
 ```
 
 Open **xStreamLab** from your application launcher or run `xstreamlab`. Open **Playlist Manager** from the app menu, select your playlist type, and choose **Add & Import**.
 
 ## Upgrade
 
-Download the newer `.noarch.rpm` from [GitHub Releases](https://github.com/CJNG20u/xlab-tv/releases). To upgrade an existing installation to v0.3.4, run:
+Run the same command again — it always fetches the newest release:
 
 ```bash
-sudo dnf install -y 'https://github.com/CJNG20u/xlab-tv/releases/download/v0.3.4/xstreamlab-0.3.4-1.fc45.noarch.rpm'
+sudo dnf install -y 'https://github.com/CJNG20u/xlab-tv/releases/latest/download/xstreamlab.noarch.rpm'
 ```
 
-For later upgrades, use the exact download URL from that release. Installed copies of the older `xlab-tv` RPM are replaced during the upgrade, and existing app data is migrated when xStreamLab first opens.
+Installed copies of the older `xlab-tv` RPM are replaced during the upgrade, and existing app data is migrated when xStreamLab first opens.
+
+## Releasing (maintainers)
+
+Bump `Version:` in `xstreamlab.spec` (and `pyproject.toml`), push, then tag:
+
+```bash
+git tag v0.3.5 && git push origin v0.3.5
+```
+
+GitHub Actions builds the RPM in a Fedora container and publishes the release. Tests run on every push.
 
 ## Uninstall
 

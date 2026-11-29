@@ -236,12 +236,32 @@ class XlabWindow(Adw.ApplicationWindow):
         now = time.monotonic()
         if now - getattr(self, "_back_at", 0) <= self.EXIT_WINDOW_S:
             self._back_at = 0
-            log.info("exit by double BACK")
-            self.player.stop()
-            self.close()          # close-request → _on_close (saves, stops recordings, restores display)
+            n = len(self.recorder.active)
+            if n:
+                self._confirm_exit(n)
+                return
+            self._exit_now()
             return
         self._back_at = now
         self.toast("Press BACK again to exit", 2)
+
+    def _exit_now(self):
+        log.info("exit by double BACK")
+        self.player.stop()
+        self.close()          # close-request → _on_close (saves, stops recordings, restores display)
+
+    def _confirm_exit(self, n: int):
+        """Recordings only run while the app is open: don't stop them without asking."""
+        what = f"{n} recording{'s' * (n != 1)} in progress"
+        dlg = Adw.AlertDialog(heading=f"{what[0].upper()}{what[1:]}",
+                              body="Exiting stops recording now (what's recorded so far is kept). Exit anyway?")
+        dlg.add_response("cancel", "Keep watching")
+        dlg.add_response("exit", "Exit")
+        dlg.set_response_appearance("exit", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+        dlg.connect("response", lambda _d, r: r == "exit" and GLib.idle_add(lambda: self._exit_now() and False))
+        self.show_dialog(dlg)
 
     # -- remapped buttons / external player ----------------------------------- #
 
@@ -430,8 +450,9 @@ class XlabWindow(Adw.ApplicationWindow):
             return True
         return bool(setting_key and self.setting(setting_key, 0))
 
-    def require_pin(self, on_ok, reason: str = "Enter PIN"):
-        """Run ``on_ok`` once the parental PIN is entered (immediately if no PIN / unlocked)."""
+    def require_pin(self, on_ok, reason: str = "Enter PIN", on_cancel=None):
+        """Run ``on_ok`` once the parental PIN is entered (immediately if no PIN / unlocked).
+        ``on_cancel`` runs on a wrong PIN or Cancel / BACK."""
         if self.unlocked or not db.has_pin(self.conn):
             on_ok()
             return
@@ -443,9 +464,12 @@ class XlabWindow(Adw.ApplicationWindow):
                 GLib.idle_add(lambda: on_ok() and False)
             else:
                 self.toast("Wrong PIN", 2)
-        self.ask_pin(reason, check)
+                if on_cancel:
+                    on_cancel()
+        self.ask_pin(reason, check, on_cancel=on_cancel)
 
-    def ask_pin(self, heading: str, on_pin, body: str = "Enter the parental PIN (number keys or keyboard)"):
+    def ask_pin(self, heading: str, on_pin, body: str = "Enter the parental PIN (number keys or keyboard)",
+                on_cancel=None):
         dlg = Adw.AlertDialog(heading=heading, body=body)
         entry = Gtk.PasswordEntry(show_peek_icon=False)
         entry.set_input_purpose(Gtk.InputPurpose.PIN)
@@ -464,6 +488,8 @@ class XlabWindow(Adw.ApplicationWindow):
             done["v"] = True
             if ok:
                 on_pin(entry.get_text())
+            elif on_cancel:
+                on_cancel()
 
         dlg.connect("response", lambda _d, r: finish(r == "ok"))
         entry.connect("activate", lambda *_: (finish(True), dlg.close()))

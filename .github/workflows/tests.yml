@@ -1,0 +1,33 @@
+# Runs the test suites on every push and pull request to main.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          dnf install -y python3 python3-pip python3-pytest python3-gobject gtk4 libadwaita \
+            mpv-libs python3-requests python3-lxml desktop-file-utils \
+            dejavu-sans-fonts adwaita-icon-theme
+          # Full FFmpeg (H.264/AAC) from RPM Fusion: the GUI test encodes a clip and mpv plays it.
+          fedora=$(rpm -E %fedora)
+          dnf install -y "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$fedora.noarch.rpm"
+          dnf swap -y ffmpeg-free ffmpeg --allowerasing
+          pip install --break-system-packages "python-mpv==$(sed -n 's/^%global pympv_ver[[:space:]]*//p' xstreamlab.spec)"
+
+      - name: Backend tests
+        run: python3 -m pytest -v test_backend.py
+
+      - name: Remote-control navigation tests (headless GTK on Broadway)
+        run: python3 -m pytest -v test_navigation.py
