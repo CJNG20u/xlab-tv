@@ -42,6 +42,7 @@ CARD_SLOT = 216               # horizontal space per poster column (card + spaci
 PAGE_ROWS = 3                 # CH_UP / CH_DOWN jump
 CATEGORY_DEBOUNCE_MS = 160
 CONTINUE = "__continue__"
+MYLIST = "__mylist__"
 ALL = "__all__"
 KINDS = {"movies": ("vod", "Movies"), "series": ("series", "Series")}
 
@@ -424,8 +425,9 @@ class VodBrowser(Gtk.Revealer):
     def stream_type(self) -> str:
         return KINDS[self.kind][0]
 
-    def open(self, kind: str):
-        """Show the poster wall for ``"movies"`` or ``"series"``."""
+    def open(self, kind: str, key=None):
+        """Show the poster wall for ``"movies"`` or ``"series"`` (``key``: start category,
+        e.g. ``MYLIST``)."""
         self.kind = kind
         self.nav.set_current(kind)
         self._show(True)
@@ -433,8 +435,9 @@ class VodBrowser(Gtk.Revealer):
         self._token += 1
         self.stack.set_visible_child_name("grid")
         self._load_ribbon()
-        self._ribbon_pos = 0
-        self._apply_category(self._ribbon[0][0] if self._ribbon else ALL)
+        keys = [k for k, _b in self._ribbon]
+        self._ribbon_pos = keys.index(key) if key in keys else 0
+        self._apply_category(self._ribbon[self._ribbon_pos][0] if self._ribbon else ALL)
         self.zone = "grid" if self.store.get_n_items() else "ribbon"
         self._focus_soon()
 
@@ -506,6 +509,7 @@ class VodBrowser(Gtk.Revealer):
         entries = []
         if db.continue_watching(self.conn, st, limit=1):
             entries.append((CONTINUE, "Continue Watching"))
+        entries.append((MYLIST, f"★ My List  {len(self._my_list())}"))
         entries.append((ALL, f"All  {sum(counts.values())}"))
         playlists = db.list_playlists(self.conn)
         for pl in playlists:
@@ -540,6 +544,9 @@ class VodBrowser(Gtk.Revealer):
         if key == CONTINUE:
             rows = db.continue_watching(self.conn, st)
             name = "Continue Watching"
+        elif key == MYLIST:
+            rows = self._my_list()
+            name = "My List"
         else:
             rows = db.list_media(self.conn, st, None if key == ALL else key)
             name = "All " + KINDS[self.kind][1] if key == ALL else next(
@@ -554,10 +561,37 @@ class VodBrowser(Gtk.Revealer):
             self.grid_sw.get_vadjustment().set_value(0)
         else:
             what = KINDS[self.kind][1].lower()
-            self.empty.set_label(f"No {what} in this category" if self._has_playlists else
+            self.empty.set_label(
+                f"Nothing in My List yet\n\nHold OK on a poster → Add to My List" if key == MYLIST else
+                f"No {what} in this category" if self._has_playlists else
                                  f"No {what} yet\n\nAdd an Xtream Codes playlist under Settings (▲ then ▶)")
             self.grid_stack.set_visible_child_name("empty")
         self._update_hints()
+
+    def _my_list(self) -> list:
+        st = self.stream_type
+        return [r for r in db.list_favorites(self.conn) if r["stream_type"] == st]
+
+    def _toggle_my_list(self, row):
+        row = db.get_channel(self.conn, row["id"]) or row
+        on = not row["is_favorite"]
+        db.set_favorite(self.conn, row["id"], on)
+        self._toast(("Added to" if on else "Removed from") + f' My List: {row["name"]}')
+        focused = self._ribbon[self._ribbon_pos][0] if self._ribbon else None
+        self._load_ribbon()
+        keys = [k for k, _b in self._ribbon]
+        self._ribbon_pos = keys.index(focused) if focused in keys else 0
+        for k, b in self._ribbon:
+            (b.add_css_class if k == self.cat_key else b.remove_css_class)("current")
+        if self.cat_key == MYLIST and self.stack.get_visible_child_name() == "grid":
+            pos = self._grid_pos
+            self._apply_category(MYLIST)
+            self._grid_pos = min(pos, max(0, self.store.get_n_items() - 1))
+            self._focus_soon()
+        if self._detail is not None and self._detail.row["id"] == row["id"]:
+            self._detail.row = db.get_channel(self.conn, row["id"]) or self._detail.row
+            self._render_detail_actions()
+            self.restore_focus()
 
     def _media_item(self, row) -> MediaItem:
         if row["stream_type"] == "vod":
@@ -974,6 +1008,10 @@ class VodBrowser(Gtk.Revealer):
                 else:
                     acts.append((f"Play {tag}", "media-playback-start-symbolic",
                                  lambda: self._play_episode(item_up, 0)))
+        fav = bool((db.get_channel(self.conn, row["id"]) or row)["is_favorite"])
+        acts.append(("Remove from My List" if fav else "Add to My List",
+                     "starred-symbolic" if fav else "non-starred-symbolic",
+                     lambda: self._toggle_my_list(row)))
         self._actions = []
         for i, (text, icon, cb) in enumerate(acts):
             b = icon_button(text, icon, "suggested" if i == 0 else "flat")
@@ -1033,6 +1071,10 @@ class VodBrowser(Gtk.Revealer):
     def _item_options(self, item: MediaItem):
         row = item.row
         actions = [PopupAction("Open details", lambda: self._open_detail(item), "go-next-symbolic")]
+        fav = bool((db.get_channel(self.conn, row["id"]) or row)["is_favorite"])
+        actions.append(PopupAction("Remove from My List" if fav else "Add to My List",
+                                   lambda: self._toggle_my_list(row),
+                                   "starred-symbolic" if fav else "non-starred-symbolic"))
         if row["stream_type"] == "vod":
             pr = db.get_progress(self.conn, row["id"], "")
             watched = bool(pr and pr["watched"])

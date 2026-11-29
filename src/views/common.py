@@ -22,6 +22,8 @@ NAV_ITEMS = (
     ("guide", "TV Guide", "x-office-calendar-symbolic"),
     ("movies", "Movies", "video-x-generic-symbolic"),
     ("series", "Series", "view-grid-symbolic"),
+    ("mylist", "My List", "starred-symbolic"),
+    ("recordings", "Recordings", "media-record-symbolic"),
     ("settings", "Settings", "emblem-system-symbolic"),
 )
 

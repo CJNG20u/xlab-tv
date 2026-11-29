@@ -23,6 +23,7 @@ back on the owning layer if anything ever moves it elsewhere.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -50,7 +51,7 @@ from .remote_input import Action, RemoteInput  # noqa: E402
 from .views import CSS as VIEWS_CSS  # noqa: E402
 from .views.common import PIP_RECT, fmt_clock  # noqa: E402
 from .views.epg_grid import EpgGrid  # noqa: E402
-from .views.vod_browser import PlaybackOSD, PlayRequest, VodBrowser  # noqa: E402
+from .views.vod_browser import MYLIST, PlaybackOSD, PlayRequest, VodBrowser  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -431,7 +432,7 @@ class XlabWindow(Adw.ApplicationWindow):
         overlay.add_overlay(self.splash)
 
         self.banner = InfoBanner(self.conn, self.logos, on_pill=self._on_pill,
-                                 get_info=self.player.get_stream_info)
+                                 get_info=self.player.get_stream_info, on_history=self._tune_history)
         overlay.add_overlay(self.banner)
 
         self.drawer = ChannelDrawer(
@@ -511,6 +512,7 @@ class XlabWindow(Adw.ApplicationWindow):
             number = ids.index(channel["id"]) + 1 if channel["id"] in ids else 0
         if self.current is not None and self.current["id"] != channel["id"]:
             self.prev = (self.current["id"], old_key)
+            self._push_history(self.current["id"])
         self._end_media()
         self.current = channel
         self.current_number = number
@@ -521,7 +523,47 @@ class XlabWindow(Adw.ApplicationWindow):
         self.drawer.set_playing(channel["id"])
         self.guide.set_playing()
         if not (self.drawer.is_open() or self.menu.is_open() or self.guide.is_open() or self.vod.is_open()):
-            self.banner.show(channel, number)
+            self._show_banner()
+
+    # -- channel history (banner "Recently watched") ------------------------- #
+
+    def _history_ids(self) -> list[int]:
+        try:
+            return [int(i) for i in json.loads(db.get_setting(self.conn, "history") or "[]")]
+        except (ValueError, TypeError):
+            return []
+
+    def _push_history(self, channel_id: int):
+        ids = [channel_id] + [i for i in self._history_ids() if i != channel_id]
+        db.set_setting(self.conn, "history", json.dumps(ids[:20]))
+
+    def _update_history_strip(self):
+        cur = self.current["id"] if self.current is not None else None
+        rows = []
+        for cid in self._history_ids():
+            if cid == cur:
+                continue
+            ch = db.get_channel(self.conn, cid)
+            if ch is not None and not ch["hidden"] and ch["stream_type"] == "live":
+                rows.append(ch)
+        self.banner.set_history(rows)
+
+    def _tune_history(self, ch):
+        key = ch["category_id"] if ch["category_id"] is not None else ALL
+        self.tune(ch, None, key, channels_for(self.conn, key))
+
+    def _show_banner(self, timeout=None):
+        if self.current is None:
+            return
+        self._refresh_current()
+        self._update_history_strip()
+        rec = db.recording_for(self.conn, self.current["id"], int(time.time()))
+        self.banner.set_pill_on("record", rec is not None and rec["status"] == "recording")
+        self.banner.set_pill_label("sleep", f"Sleep {self.sleep_minutes} min" if self.sleep_until else "Sleep")
+        if timeout is None:
+            self.banner.show(self.current, self.current_number)
+        else:
+            self.banner.show(self.current, self.current_number, timeout)
 
     def _play(self, url: str, start: float | None = None):
         self._play_failed = False
@@ -806,6 +848,19 @@ class XlabWindow(Adw.ApplicationWindow):
             self.cycle_subtitles()
         elif key == "favorite" and self.current is not None:
             self.toggle_favorite(self.current)
+        elif key == "record" and self.current is not None:
+            self.record_now(self.current)
+            rec = db.recording_for(self.conn, self.current["id"], int(time.time()))
+            self.banner.set_pill_on("record", rec is not None and rec["status"] == "recording")
+        elif key == "sleep":
+            steps = [0, 15, 30, 60, 90, 120]
+            cur = self.sleep_minutes if self.sleep_until else 0
+            nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else 15
+            self.set_sleep_timer(nxt)
+            self.banner.set_pill_label("sleep", f"Sleep {nxt} min" if nxt else "Sleep")
+        elif key == "settings":
+            self.banner.hide()
+            self.open_settings()
 
     def _on_nav(self, name: str):
         if name == "settings":
@@ -814,12 +869,19 @@ class XlabWindow(Adw.ApplicationWindow):
             self.open_guide()
         elif name in ("movies", "series"):
             self.open_vod(name)
+        elif name == "mylist":
+            self.open_vod("movies", MYLIST)
+        elif name == "recordings":
+            self.guide.close()
+            self.vod.close()
+            self.drawer.close()
+            self.open_recordings()
         elif name == "live":
             self.guide.close()
             self.vod.close()
             self.drawer.close()
 
-    def open_vod(self, kind: str):
+    def open_vod(self, kind: str, key=None):
         """Movies / Series browser. Live playback stops while browsing (resumes on BACK)."""
         if self.mode == "vod":
             self.stop_media(reopen=False)
@@ -834,7 +896,7 @@ class XlabWindow(Adw.ApplicationWindow):
             self.mode = None
             self.player.stop()
         self.splash.set_visible(False)
-        self.vod.open(kind)
+        self.vod.open(kind, key)
         self._check_focus_soon()
 
     def open_media_item(self, row):
@@ -1246,9 +1308,26 @@ class XlabWindow(Adw.ApplicationWindow):
                 self.numbers.cancel()
                 return True
 
+        tivimate = self.setting("remote_layout", "tivimate") == "tivimate"
         match action:
             case Action.GUIDE:
                 self.open_guide()
+            case Action.OK_SHORT if tivimate:
+                # TiviMate: OK shows the info banner, OK again opens the channel list.
+                if self.banner.is_visible() or self.current is None:
+                    self.banner.hide()
+                    self.drawer.open()
+                else:
+                    self._show_banner()
+            case Action.DPAD_LEFT if tivimate:
+                self.banner.hide()
+                self.open_guide()
+            case Action.DPAD_DOWN if tivimate:
+                # ▼ banner → ▼ recently watched → ▼ quick actions
+                if self.banner.is_visible():
+                    self.banner.focus_pills()
+                else:
+                    self._show_banner()
             case Action.OK_SHORT | Action.DPAD_LEFT:
                 self.banner.hide()
                 self.drawer.open()
@@ -1272,8 +1351,7 @@ class XlabWindow(Adw.ApplicationWindow):
                 if self.banner.is_visible():
                     self.banner.hide()
                 elif self.current is not None:
-                    self._refresh_current()
-                    self.banner.show(self.current, self.current_number)
+                    self._show_banner()
             case Action.BACK:
                 if self.banner.is_visible():
                     self.banner.hide()
@@ -1364,6 +1442,7 @@ BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (1
                   (400, "Very large (400 MB)"))
 DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
 REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
+LAYOUT_CHOICES = (("tivimate", "TiviMate"), ("classic", "Classic xlab-tv"))
 TIMESHIFT_CHOICES = ((0, "Off"), (30, "30 minutes"), (60, "1 hour"), (120, "2 hours"))
 REMINDER_CHOICES = (("ask", "Ask me"), ("switch", "Switch channel automatically"))
 LOGO_CHOICES = (("missing", "Only when the playlist has none"), ("always", "Always (replace playlist logos)"),
@@ -1396,6 +1475,11 @@ class SettingsDialog(Adw.PreferencesDialog):
             if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Recordings", activatable=True)
         recs.connect("activated", lambda *_: self._open_recordings())
         general.add(recs)
+        self._combo(general, "Remote buttons",
+                    "TiviMate: OK info · OK again channels · ◀ TV Guide · ▼ recent & actions. "
+                    "Classic: OK / ◀ channels · ▼ channel down",
+                    LAYOUT_CHOICES, win.setting("remote_layout", "tivimate"),
+                    lambda v: db.set_setting(win.conn, "remote_layout", v))
         self._combo(general, "Refresh playlists & guide", "Re-download automatically in the background",
                     REFRESH_CHOICES, win.setting("auto_refresh_h", 0), self._set_refresh)
         left = int((win.sleep_until - time.time()) // 60) + 1 if win.sleep_until else 0

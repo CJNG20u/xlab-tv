@@ -18,9 +18,13 @@ BANNER_S = 5          # visible after a zap / INFO
 PILLS_IDLE_S = 10     # while the pills have focus, hide after this much inactivity
 
 PILLS = (("guide", "Guide", "x-office-calendar-symbolic"),
+         ("record", "Record", "media-record-symbolic"),
          ("audio", "Audio", "audio-speakers-symbolic"),
          ("subtitles", "Subtitles", "media-view-subtitles-symbolic"),
-         ("favorite", "Favorite", "non-starred-symbolic"))
+         ("favorite", "Favorite", "non-starred-symbolic"),
+         ("sleep", "Sleep", "preferences-system-time-symbolic"),
+         ("settings", "Settings", "emblem-system-symbolic"))
+HISTORY_MAX = 10
 
 CSS = """
 .banner { background-image: linear-gradient(to top, rgba(11,14,20,0.96), rgba(11,14,20,0.86));
@@ -44,6 +48,10 @@ progressbar.banner-progress progress { min-height: 6px; background-color: #1E90F
 .banner-pills button label { font-size: 17px; }
 .banner-pills.idle { opacity: 0.6; }
 .banner .fav-star { color: #FFC83D; }
+.banner-history button { border-radius: 12px; padding: 6px 12px; background-color: alpha(#ffffff, 0.06); }
+.banner-history .hist-name { font-size: 15px; }
+.banner-history-title { font-size: 13px; font-weight: 800; letter-spacing: 2px; color: alpha(#E8ECF4, 0.5); }
+.banner-pills button.on { background-color: alpha(#E5484D, 0.85); }
 """
 
 
@@ -54,7 +62,7 @@ class InfoBanner(Gtk.Revealer):
     """
 
     def __init__(self, conn, logos: LogoCache, *, on_pill: Callable[[str], None],
-                 get_info: Callable[[], dict]):
+                 get_info: Callable[[], dict], on_history: Callable | None = None):
         super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, transition_duration=180,
                          valign=Gtk.Align.END, halign=Gtk.Align.FILL, reveal_child=False)
         self.conn, self.logos = conn, logos
@@ -64,6 +72,11 @@ class InfoBanner(Gtk.Revealer):
         self._tick_timer = 0
         self._pill_pos = 0
         self._pills_focused = False
+        self._zone: str | None = None          # None | "history" | "pills"
+        self._on_history = on_history
+        self._history: list = []               # channel rows, most recent first
+        self._hist_buttons: list[Gtk.Button] = []
+        self._hist_pos = 0
         self._build()
         set_layer_focusable(self, False)
 
@@ -115,6 +128,15 @@ class InfoBanner(Gtk.Revealer):
         top.append(info)
         root.append(top)
 
+        # Recently watched (▼ once), quick actions (▼ again)
+        self.history_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.history_box.append(label("RECENTLY WATCHED", "banner-history-title", ellipsize=False))
+        self.history_row = Gtk.Box(spacing=10)
+        self.history_row.add_css_class("banner-history")
+        self.history_box.append(self.history_row)
+        self.history_box.set_visible(False)
+        root.append(self.history_box)
+
         bottom = Gtk.Box(spacing=16)
         self.pills_box = Gtk.Box(spacing=12)
         self.pills_box.add_css_class("banner-pills")
@@ -130,7 +152,7 @@ class InfoBanner(Gtk.Revealer):
             self.pills_box.append(b)
             self.pills.append((key, b, lbl, img))
         bottom.append(self.pills_box)
-        self.hint = label("▼ Options", "banner-hint", ellipsize=False)
+        self.hint = label("▼ Recent & options", "banner-hint", ellipsize=False)
         self.hint.set_valign(Gtk.Align.CENTER)
         bottom.append(self.hint)
         bottom.append(Gtk.Box(hexpand=True))
@@ -237,18 +259,64 @@ class InfoBanner(Gtk.Revealer):
 
     # -- pills / focus ------------------------------------------------------ #
 
+    def set_history(self, channels: list):
+        """Recently watched channels (most recent first, the playing one excluded)."""
+        self._history = list(channels)[:HISTORY_MAX]
+        for b in self._hist_buttons:
+            self.history_row.remove(b)
+        self._hist_buttons = []
+        for ch in self._history:
+            box = Gtk.Box(spacing=8)
+            pic = logo_picture(48, 28)
+            self.logos.set_picture(pic, ch["logo_url"])
+            box.append(pic)
+            box.append(label(ch["name"], "hist-name", max_width_chars=14))
+            b = Gtk.Button(child=box)
+            b.connect("clicked", lambda _b, c=ch: self._pick_history(c))
+            self.history_row.append(b)
+            self._hist_buttons.append(b)
+        self._hist_pos = min(self._hist_pos, max(0, len(self._hist_buttons) - 1))
+
+    def _pick_history(self, ch):
+        self._set_zone(None)
+        if self._on_history:
+            self._on_history(ch)
+
+    def set_pill_on(self, key: str, on: bool):
+        for k, b, _lbl, _img in self.pills:
+            if k == key:
+                (b.add_css_class if on else b.remove_css_class)("on")
+
     def focus_pills(self):
+        """▼ from plain playback: first the history strip (if any), then the action pills."""
         if not self.is_visible():
             return
-        self._set_pills_focused(True)
+        self.focus_down()
+
+    def focus_down(self):
+        if self._zone is None and self._hist_buttons:
+            self._set_zone("history")
+        else:
+            self._set_zone("pills")
         self._arm(PILLS_IDLE_S)
         self.restore_focus()
+
+    def _set_zone(self, zone: str | None):
+        self._set_pills_focused(zone is not None)
+        self._zone = zone
+        self.history_box.set_visible(zone is not None and bool(self._hist_buttons))
+        if zone == "pills":
+            self.pills_box.remove_css_class("idle")
+        elif zone == "history":
+            self.pills_box.add_css_class("idle")
 
     def _set_pills_focused(self, on: bool):
         if not on:
             root = self.get_root()
             if root is not None and contains(self, root.get_focus()):
                 root.set_focus(None)
+            self._zone = None
+            self.history_box.set_visible(False)
         self._pills_focused = on
         set_layer_focusable(self, on)
         self.hint.set_visible(not on)
@@ -257,23 +325,43 @@ class InfoBanner(Gtk.Revealer):
     def restore_focus(self) -> bool:
         if not self._pills_focused:
             return False
-        self.pills[self._pill_pos][1].grab_focus()
+        if self._zone == "history" and self._hist_buttons:
+            self._hist_buttons[self._hist_pos].grab_focus()
+        else:
+            self.pills[self._pill_pos][1].grab_focus()
         return True
 
     def handle(self, a: Action) -> bool:
-        """Only called while the pills hold focus. ``False`` → window handles it (zap, volume…)."""
+        """Only called while the strips hold focus. ``False`` → window handles it (volume…)."""
         self._arm(PILLS_IDLE_S)
+        hist = self._zone == "history"
+        n = len(self._hist_buttons) if hist else len(self.pills)
         if a in (Action.DPAD_LEFT, Action.DPAD_RIGHT):
             step = -1 if a is Action.DPAD_LEFT else 1
-            self._pill_pos = max(0, min(len(self.pills) - 1, self._pill_pos + step))
+            if hist:
+                self._hist_pos = max(0, min(n - 1, self._hist_pos + step))
+            else:
+                self._pill_pos = max(0, min(n - 1, self._pill_pos + step))
             self.restore_focus()
         elif a in (Action.OK_SHORT, Action.OK_LONG):
-            self._press(self.pills[self._pill_pos][0])
-        elif a in (Action.DPAD_UP, Action.BACK):
-            self._set_pills_focused(False)
-            self._arm(BANNER_S)
+            if hist:
+                self._pick_history(self._history[self._hist_pos])
+            else:
+                self._press(self.pills[self._pill_pos][0])
         elif a is Action.DPAD_DOWN:
-            pass
+            if hist:
+                self._set_zone("pills")
+                self.restore_focus()
+        elif a is Action.DPAD_UP:
+            if not hist and self._hist_buttons:
+                self._set_zone("history")
+                self.restore_focus()
+            else:
+                self._set_zone(None)
+                self._arm(BANNER_S)
+        elif a is Action.BACK:
+            self._set_zone(None)
+            self._arm(BANNER_S)
         else:
             return False
         return True
