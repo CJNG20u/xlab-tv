@@ -219,6 +219,16 @@ def list_playlists(conn) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM playlists ORDER BY name").fetchall()
 
 
+def update_playlist(conn, playlist_id: int, name: str, type: str, url: str,
+                    username: str | None = None, password: str | None = None,
+                    epg_url: str | None = None) -> None:
+    """Edit a playlist's details. Channels are kept and re-synced on the next import."""
+    conn.execute(
+        "UPDATE playlists SET name=?, type=?, url=?, username=?, password=?, epg_url=? WHERE id=?",
+        (name, type, url, username, password, epg_url, playlist_id),
+    )
+
+
 def delete_playlist(conn, playlist_id: int) -> None:
     conn.execute("DELETE FROM playlists WHERE id=?", (playlist_id,))
 

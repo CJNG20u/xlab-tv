@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -20,15 +21,80 @@ from . import db
 USER_AGENT = "Lavf/60.16.100"
 HTTP_TIMEOUT = 30
 
+# Many IPTV panels (XUI / Xtream UI and friends) block ffmpeg's "Lavf" agent for
+# playlist and API downloads to stop restreamers, answering with non-standard codes
+# such as 884. When that happens we retry with agents of popular players and keep
+# whichever one the host accepted for later requests.
+FALLBACK_USER_AGENTS = (
+    "TiviMate/5.1.6 (Android 12)",
+    "VLC/3.0.20 LibVLC/3.0.20",
+    "okhttp/4.12.0",
+)
+_RETRY_STATUSES = {400, 403, 405, 406, 429, 451, 500, 502, 503, 512, 513, 520, 521, 884}
+_host_agent: dict[str, str] = {}
+
+
+class PlaylistHTTPError(RuntimeError):
+    """A playlist/API download failed with an HTTP status; message is user-facing."""
+
+    def __init__(self, status: int, url: str):
+        self.status = status
+        host = urllib.parse.urlsplit(url).netloc
+        if status == 884 or status >= 600:
+            hint = (f"{host} refused the download (HTTP {status}). This is the provider "
+                    "blocking this client or M3U downloads — add it as Xtream Codes instead.")
+        elif status in (401, 403):
+            hint = f"{host} denied access (HTTP {status}) — check the username/password."
+        elif status == 404:
+            hint = f"Playlist not found on {host} (HTTP 404) — check the URL."
+        else:
+            hint = f"{host} returned HTTP {status}."
+        super().__init__(hint)
+
 
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
 
-def http_open(url: str, timeout: float = HTTP_TIMEOUT):
-    """Open ``url`` with the player User-Agent. Returns a streaming response."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+def _open_with(url: str, agent: str, timeout: float):
+    req = urllib.request.Request(url, headers={"User-Agent": agent, "Accept": "*/*"})
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def http_open(url: str, timeout: float = HTTP_TIMEOUT):
+    """Open ``url`` with the player User-Agent, falling back to other player agents
+    if the server rejects it. Returns a streaming response."""
+    host = urllib.parse.urlsplit(url).netloc
+    first = _host_agent.get(host, USER_AGENT)
+    agents = [first] + [a for a in (USER_AGENT, *FALLBACK_USER_AGENTS) if a != first]
+    last_error: urllib.error.HTTPError | None = None
+    for agent in agents:
+        try:
+            resp = _open_with(url, agent, timeout)
+        except urllib.error.HTTPError as e:
+            last_error = e
+            if e.code not in _RETRY_STATUSES and e.code < 600:
+                break
+            continue
+        _host_agent[host] = agent
+        return resp
+    assert last_error is not None
+    raise PlaylistHTTPError(last_error.code, url) from last_error
+
+
+def xtream_login_from_url(url: str) -> tuple[str, str, str] | None:
+    """``http://h:8080/get.php?username=u&password=p&type=m3u_plus`` -> (server, user, pass).
+
+    Lets an M3U link from an Xtream panel be imported through ``player_api.php``
+    (what TiviMate does), which panels rarely block.
+    """
+    parts = urllib.parse.urlsplit(url.strip())
+    if not parts.scheme.startswith("http") or not parts.path.lower().endswith("get.php"):
+        return None
+    q = dict(urllib.parse.parse_qsl(parts.query))
+    if not q.get("username") or not q.get("password"):
+        return None
+    return f"{parts.scheme}://{parts.netloc}", q["username"], q["password"]
 
 
 def http_get_text(url: str, timeout: float = HTTP_TIMEOUT) -> str:

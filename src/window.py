@@ -798,9 +798,11 @@ class PlaylistManager(Adw.PreferencesDialog):
         self.list_group = Adw.PreferencesGroup(title="Playlists")
         page.add(self.list_group)
         self._rows: list = []
+        self._editing: int | None = None  # playlist id being edited, None = adding
 
         add = Adw.PreferencesGroup(title="Add Playlist",
                                    description="Xtream Codes login or an M3U/M3U8 URL or file path")
+        self.form_group = add
         page.add(add)
         self.type_row = Adw.ComboRow(title="Type", model=Gtk.StringList.new(["Xtream Codes", "M3U"]))
         self.type_row.connect("notify::selected", lambda *_: self._sync_type())
@@ -815,7 +817,13 @@ class PlaylistManager(Adw.PreferencesDialog):
         self.add_btn.add_css_class("suggested-action")
         self.add_btn.add_css_class("pill")
         self.add_btn.connect("clicked", self._on_add)
-        add.add(self.add_btn)
+        self.cancel_btn = Gtk.Button(label="Cancel", margin_top=12, visible=False)
+        self.cancel_btn.add_css_class("pill")
+        self.cancel_btn.connect("clicked", lambda *_: self._end_edit())
+        btns = Gtk.Box(spacing=12, halign=Gtk.Align.END)
+        btns.append(self.cancel_btn)
+        btns.append(self.add_btn)
+        add.add(btns)
 
         self._sync_type()
         self._refresh()
@@ -843,14 +851,40 @@ class PlaylistManager(Adw.PreferencesDialog):
             refresh = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER,
                                  tooltip_text="Refresh")
             refresh.connect("clicked", lambda _b, pid=pl["id"]: self._import(pid))
+            edit = Gtk.Button(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER,
+                              tooltip_text="Edit")
+            edit.connect("clicked", lambda _b, p=pl: self._begin_edit(p))
             delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
                                 tooltip_text="Delete")
             delete.add_css_class("destructive-action")
             delete.connect("clicked", lambda _b, p=pl: self._confirm_delete(p))
+            row.add_suffix(edit)
             row.add_suffix(refresh)
             row.add_suffix(delete)
             self.list_group.add(row)
             self._rows.append(row)
+
+    def _begin_edit(self, pl):
+        self._editing = pl["id"]
+        self.type_row.set_selected(0 if pl["type"] == "xtream" else 1)
+        self.name_row.set_text(pl["name"] or "")
+        self.url_row.set_text(pl["url"] or "")
+        self.user_row.set_text(pl["username"] or "")
+        self.pass_row.set_text(pl["password"] or "")
+        self.epg_row.set_text(pl["epg_url"] or "")
+        self.form_group.set_title(f'Edit “{pl["name"]}”')
+        self.add_btn.set_label("Save & Re-import")
+        self.cancel_btn.set_visible(True)
+        self._sync_type()
+        self.name_row.grab_focus()
+
+    def _end_edit(self):
+        self._editing = None
+        for r in (self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row):
+            r.set_text("")
+        self.form_group.set_title("Add Playlist")
+        self.add_btn.set_label("Add & Import")
+        self.cancel_btn.set_visible(False)
 
     def _on_add(self, _btn):
         xtream = self.type_row.get_selected() == 0
@@ -861,10 +895,14 @@ class PlaylistManager(Adw.PreferencesDialog):
         if not url or (xtream and not (user and pw)):
             self.add_toast(Adw.Toast(title="URL" + (", username and password" if xtream else "") + " required"))
             return
-        pid = db.add_playlist(self.win.conn, name or url, "xtream" if xtream else "m3u", url,
-                              user if xtream else None, pw if xtream else None, epg)
-        for r in (self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row):
-            r.set_text("")
+        args = (name or url, "xtream" if xtream else "m3u", url,
+                user if xtream else None, pw if xtream else None, epg)
+        if self._editing is not None:
+            pid = self._editing
+            db.update_playlist(self.win.conn, pid, *args)
+        else:
+            pid = db.add_playlist(self.win.conn, *args)
+        self._end_edit()
         self._refresh()
         self._import(pid)
 
@@ -899,7 +937,21 @@ class PlaylistManager(Adw.PreferencesDialog):
                     counts = parsers.import_xtream(conn, playlist_id, client)
                     msg = f'{pl["name"]}: {counts.get("live", 0)} channels'
                 else:
-                    n = parsers.import_m3u(conn, playlist_id, parsers.load_m3u(pl["url"]))
+                    try:
+                        n = parsers.import_m3u(conn, playlist_id, parsers.load_m3u(pl["url"]))
+                    except parsers.PlaylistHTTPError:
+                        # get.php links from Xtream panels: the panel may block M3U downloads
+                        # (e.g. HTTP 884) but still serve player_api.php, like TiviMate uses.
+                        login = parsers.xtream_login_from_url(pl["url"])
+                        if not login:
+                            raise
+                        client = parsers.XtreamClient(*login)
+                        client.authenticate()
+                        server, user, pw = login
+                        db.update_playlist(conn, playlist_id, pl["name"], "xtream", server, user, pw,
+                                           pl["epg_url"])
+                        n = parsers.import_xtream(conn, playlist_id, client).get("live", 0)
+                        GLib.idle_add(done, f'{pl["name"]}: M3U download blocked — switched to Xtream Codes', False)
                     msg = f'{pl["name"]}: {n} channels'
                 GLib.idle_add(done, msg, False)
                 epg = db.get_playlist(conn, playlist_id)["epg_url"]

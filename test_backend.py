@@ -435,3 +435,62 @@ class GuideAndVodLogicTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class BlockingPanel(BaseHTTPRequestHandler):
+    """Panel that answers HTTP 884 to ffmpeg's agent and blocks get.php for everyone."""
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        ua = self.headers.get("User-Agent") or ""
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/get.php" or ua.startswith("Lavf"):
+            self.send_response(884)
+            self.end_headers()
+            return
+        body = b"#EXTM3U\n#EXTINF:-1 group-title=\"News\",CNN\nhttp://x/cnn.ts\n"
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class BlockedPanelTest(unittest.TestCase):
+    def setUp(self):
+        parsers._host_agent.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), BlockingPanel)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.host = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_falls_back_to_player_user_agent(self):
+        pl = parsers.load_m3u(self.host + "/list.m3u")
+        self.assertEqual([e.name for e in pl.entries], ["CNN"])
+        self.assertNotEqual(parsers._host_agent[self.host[7:]], parsers.USER_AGENT)
+
+    def test_884_gives_readable_error(self):
+        with self.assertRaises(parsers.PlaylistHTTPError) as cm:
+            parsers.load_m3u(self.host + "/get.php?username=u&password=p&type=m3u_plus")
+        self.assertEqual(cm.exception.status, 884)
+        self.assertIn("Xtream Codes", str(cm.exception))
+
+    def test_xtream_login_from_get_php(self):
+        self.assertEqual(parsers.xtream_login_from_url("http://h:8080/get.php?username=a&password=b%2Fc&type=m3u_plus"),
+                         ("http://h:8080", "a", "b/c"))
+        self.assertIsNone(parsers.xtream_login_from_url("http://h/list.m3u"))
+
+
+class EditPlaylistTest(unittest.TestCase):
+    def test_update_playlist(self):
+        with tempfile.TemporaryDirectory() as d:
+            conn = db.connect(Path(d) / "t.db")
+            pid = db.add_playlist(conn, "Old", "m3u", "http://a/list.m3u")
+            db.update_playlist(conn, pid, "New", "xtream", "http://b:8080", "u", "p", "http://b/epg.xml")
+            pl = db.get_playlist(conn, pid)
+            self.assertEqual((pl["name"], pl["type"], pl["url"], pl["username"], pl["epg_url"]),
+                             ("New", "xtream", "http://b:8080", "u", "http://b/epg.xml"))
+            conn.close()
