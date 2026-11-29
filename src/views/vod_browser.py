@@ -1133,10 +1133,16 @@ class PlaybackOSD(Gtk.Revealer):
         self.set_can_focus(False)
         self.set_can_target(False)
 
-    def set_media(self, title: str, subtitle: str):
+    HINT = "◀ −10 s   ▶ +30 s   OK Pause   CH± ±10 min   BACK Stop"
+    LIVE_HINT = "◀ −10 s   ▶ +30 s   OK Pause/Play   ▲▼ Change channel   BACK Back to live"
+
+    def set_media(self, title: str, subtitle: str, live: bool = False):
+        """``live``: timeshift — the bar is the buffer and the time shows how far behind live."""
+        self.live = live
         self.title.set_label(title)
         self.sub.set_label(subtitle)
         self.sub.set_visible(bool(subtitle))
+        self.hint.set_label(self.LIVE_HINT if live else self.HINT)
 
     def show(self):
         self.refresh()
@@ -1170,6 +1176,10 @@ class PlaybackOSD(Gtk.Revealer):
     def refresh(self):
         pos, dur, paused = self._get_pos()
         self.bar.set_fraction(min(1.0, (pos or 0) / dur) if dur else 0)
-        self.time.set_label(f"{fmt_clock(pos)} / {fmt_clock(dur)}" if dur else fmt_clock(pos))
+        if getattr(self, "live", False):
+            behind = (dur - pos) if dur and pos is not None else 0
+            self.time.set_label(f"LIVE −{fmt_clock(behind)}" if behind > 3 else "LIVE")
+        else:
+            self.time.set_label(f"{fmt_clock(pos)} / {fmt_clock(dur)}" if dur else fmt_clock(pos))
         self.state.set_from_icon_name("media-playback-pause-symbolic" if paused
                                       else "media-playback-start-symbolic")

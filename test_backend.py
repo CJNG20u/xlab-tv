@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -641,3 +642,78 @@ class GuideSourcesTest(unittest.TestCase):
         self.assertEqual(db.apply_logo_folder(self.conn, str(folder)), 2)
         self.assertTrue(logo("Sky Sports Main").endswith("Sky Sports-Main.PNG"))
         self.assertTrue(logo("BBC One").endswith("bbc1.uk.svg"))
+
+
+class ScheduleTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.conn = db.connect(Path(self.d.name) / "t.db")
+        pid = db.add_playlist(self.conn, "P", "m3u", "u")
+        with db.transaction(self.conn):
+            m = db.sync_categories(self.conn, pid, "live", [("n", "News")])
+            db.sync_channels(self.conn, pid, "live", [
+                {"external_id": "1", "category_id": m["n"], "name": "CNN", "stream_url": "http://s/1"}])
+        self.ch = self.conn.execute("SELECT * FROM channels").fetchone()
+
+    def tearDown(self):
+        self.conn.close()
+        self.d.cleanup()
+
+    def test_reminders(self):
+        now = int(time.time())
+        db.add_reminder(self.conn, self.ch["id"], "Show", now + 600, now + 1200)
+        db.add_reminder(self.conn, self.ch["id"], "Show", now + 600, now + 1200)   # no duplicate
+        self.assertTrue(db.has_reminder(self.conn, self.ch["id"], now + 600))
+        self.assertEqual(db.due_reminders(self.conn, now), [])
+        due = db.due_reminders(self.conn, now + 550)
+        self.assertEqual(len(due), 1)
+        db.mark_reminder(self.conn, due[0]["id"], 1)
+        self.assertEqual(len(db.due_reminders(self.conn, now + 601)), 1)   # warned, not yet done
+        db.mark_reminder(self.conn, due[0]["id"], 2)
+        self.assertEqual(db.due_reminders(self.conn, now + 601), [])
+        db.prune_reminders(self.conn, now + 1300)
+        self.assertEqual(db.list_reminders(self.conn), [])
+
+    def test_recording_schedule(self):
+        now = int(time.time())
+        rid = db.add_recording(self.conn, self.ch, "Late", now + 3600, now + 7200)
+        self.assertIsNone(db.add_recording(self.conn, self.ch, "Overlap", now + 5000, now + 9000))
+        self.assertEqual(db.recordings_to_start(self.conn, now), [])
+        self.assertEqual([r["id"] for r in db.recordings_to_start(self.conn, now + 3550)], [rid])
+        self.assertEqual(db.recording_for(self.conn, self.ch["id"], now + 4000)["id"], rid)
+        db.expire_missed_recordings(self.conn, now + 7300)
+        self.assertEqual(db.get_recording(self.conn, rid)["status"], "failed")
+
+    def test_recorder_runs_and_stops(self):
+        from src import recorder
+        folder = Path(self.d.name) / "rec"
+        orig_cmd, orig_avail = recorder.ffmpeg_cmd, recorder.Recorder.available
+        recorder.ffmpeg_cmd = lambda url, path, d=None: [
+            sys.executable, "-c", f"open({path!r}, 'wb').write(b'ts'); import time; time.sleep(30)"]
+        recorder.Recorder.available = staticmethod(lambda: True)
+        try:
+            rec = recorder.Recorder(self.conn, lambda: str(folder))
+            now = int(time.time())
+            rid = db.add_recording(self.conn, self.ch, "News: Live/Special", now, now + 3600)
+            rec.tick()
+            r = db.get_recording(self.conn, rid)
+            self.assertEqual(r["status"], "recording")
+            self.assertTrue(r["path"].startswith(str(folder)))
+            self.assertNotIn("/Special", Path(r["path"]).name)
+            for _ in range(50):
+                if os.path.exists(r["path"]):
+                    break
+                time.sleep(0.05)
+            rec.stop(rid)
+            self.assertEqual(db.get_recording(self.conn, rid)["status"], "done")
+            self.assertTrue(os.path.exists(r["path"]))
+            self.assertEqual(rec.active, {})
+        finally:
+            recorder.ffmpeg_cmd, recorder.Recorder.available = orig_cmd, orig_avail
+
+    def test_ffmpeg_command(self):
+        from src import recorder
+        cmd = recorder.ffmpeg_cmd("http://h/live/1.ts", "/tmp/x.ts")
+        self.assertEqual(cmd[0], "ffmpeg")
+        self.assertIn("copy", cmd)
+        self.assertEqual(cmd[-1], "/tmp/x.ts")

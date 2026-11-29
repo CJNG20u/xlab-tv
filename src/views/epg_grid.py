@@ -327,12 +327,14 @@ class EpgGrid(Gtk.Revealer):
     """
 
     def __init__(self, conn, logos: LogoCache, *, get_playing, on_tune, on_fullscreen, on_catchup,
-                 on_nav, on_closed, toast):
+                 on_nav, on_closed, toast, on_remind=None, on_record=None):
         super().__init__(transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=150,
                          halign=Gtk.Align.FILL, valign=Gtk.Align.FILL, reveal_child=False)
         self.conn, self.logos = conn, logos
         self._get_playing, self._on_tune, self._on_fullscreen = get_playing, on_tune, on_fullscreen
         self._on_catchup, self._on_nav, self._on_closed, self._toast = on_catchup, on_nav, on_closed, toast
+        # (channel, title, start, end) -> toggle a reminder / recording for a programme
+        self._on_remind, self._on_record = on_remind, on_record
 
         self._open = False
         self.zone = "grid"           # grid | cats | rail
@@ -964,6 +966,18 @@ class EpgGrid(Gtk.Revealer):
                                            "document-open-recent-symbolic"))
             actions.append(PopupAction(f'Watch {ch["name"]} live', lambda: self._tune(ch),
                                        "video-display-symbolic"))
+        title = b.title
+        if b.real_start > now and self._on_remind is not None:
+            has = db.has_reminder(self.conn, ch["id"], int(s))
+            actions.append(PopupAction("Remove reminder" if has else "Remind me",
+                                       lambda: self._on_remind(ch, title, int(s), int(e)),
+                                       "alarm-symbolic"))
+        if e > now and self._on_record is not None:
+            rec = db.recording_for(self.conn, ch["id"], int(max(s, now)))
+            label_ = ("Stop recording" if rec["status"] == "recording" else "Cancel recording") if rec \
+                else ("Record" if b.real_start > now else "Record now")
+            actions.append(PopupAction(label_, lambda: self._on_record(ch, title, int(s), int(e)),
+                                       "media-record-symbolic"))
         actions.append(PopupAction("Close", None, "window-close-symbolic"))
         self.popup.open(b.title, sub, b.description or "No description available.", actions)
 

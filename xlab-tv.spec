@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xlab-tv
-Version:        0.1.8
+Version:        0.1.9
 Release:        1%{?dist}
 Summary:        Native Linux 10-foot TV IPTV player
 License:        Proprietary
@@ -28,6 +28,7 @@ Requires:       python3-pip
 Requires:       libcec
 Requires:       hicolor-icon-theme
 Requires:       polkit
+Recommends:     /usr/bin/ffmpeg
 
 %description
 xlab-tv is a GTK4/libadwaita IPTV player designed for the living room:
@@ -77,6 +78,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.9-1
+- Reminders (ask or auto-switch), recording with ffmpeg (now / scheduled), timeshift
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.8-1
 - Multiple EPG sources per playlist, guide time offset, logos from EPG or a local folder
 

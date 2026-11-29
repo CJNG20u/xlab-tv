@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 -- Small key/value store for UI state (last channel, volume, ...). Added in v2;
@@ -94,6 +94,31 @@ CREATE TABLE IF NOT EXISTS watch_progress (
     PRIMARY KEY (channel_id, episode_id)
 );
 CREATE INDEX IF NOT EXISTS idx_progress_recent ON watch_progress (updated_at);
+
+-- Programme reminders and recordings (v6). Times are unix seconds.
+CREATE TABLE IF NOT EXISTS reminders (
+    id          INTEGER PRIMARY KEY,
+    channel_id  INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL,
+    start_ts    INTEGER NOT NULL,
+    end_ts      INTEGER NOT NULL,
+    notified    INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (channel_id, start_ts)
+);
+CREATE TABLE IF NOT EXISTS recordings (
+    id          INTEGER PRIMARY KEY,
+    channel_id  INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+    channel_name TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    start_ts    INTEGER NOT NULL,
+    end_ts      INTEGER NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'scheduled'
+                CHECK (status IN ('scheduled', 'recording', 'done', 'failed', 'cancelled')),
+    path        TEXT,
+    error       TEXT,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings (status, start_ts);
 
 -- User-made channel groups (v4), shown after Favorites / All Channels.
 CREATE TABLE IF NOT EXISTS custom_groups (
@@ -608,6 +633,98 @@ def apply_logo_folder(conn, folder: str) -> int:
         if hit:
             n += conn.execute("UPDATE channels SET logo_url=? WHERE id=?", (hit, ch["id"])).rowcount
     return n
+
+
+# -- reminders --------------------------------------------------------------- #
+
+def add_reminder(conn, channel_id: int, title: str, start_ts: int, end_ts: int) -> None:
+    conn.execute("INSERT OR IGNORE INTO reminders (channel_id, title, start_ts, end_ts) VALUES (?,?,?,?)",
+                 (channel_id, title, int(start_ts), int(end_ts)))
+
+
+def delete_reminder(conn, channel_id: int, start_ts: int) -> None:
+    conn.execute("DELETE FROM reminders WHERE channel_id=? AND start_ts=?", (channel_id, int(start_ts)))
+
+
+def has_reminder(conn, channel_id: int, start_ts: int) -> bool:
+    return conn.execute("SELECT 1 FROM reminders WHERE channel_id=? AND start_ts=?",
+                        (channel_id, int(start_ts))).fetchone() is not None
+
+
+def due_reminders(conn, now: int, lead_s: int = 60) -> list[sqlite3.Row]:
+    """Reminders not yet handled (``notified`` 0 = new, 1 = warned, 2 = done) whose
+    programme starts within ``lead_s`` and hasn't ended."""
+    return conn.execute("SELECT * FROM reminders WHERE notified<2 AND start_ts<=? AND end_ts>? "
+                        "ORDER BY start_ts", (now + lead_s, now)).fetchall()
+
+
+def mark_reminder(conn, reminder_id: int, notified: int) -> None:
+    conn.execute("UPDATE reminders SET notified=? WHERE id=?", (notified, reminder_id))
+
+
+def prune_reminders(conn, now: int) -> None:
+    conn.execute("DELETE FROM reminders WHERE end_ts<=?", (now,))
+
+
+def list_reminders(conn) -> list[sqlite3.Row]:
+    return conn.execute("""SELECT r.*, c.name AS channel_name FROM reminders r
+                           JOIN channels c ON c.id = r.channel_id ORDER BY r.start_ts""").fetchall()
+
+
+# -- recordings -------------------------------------------------------------- #
+
+def add_recording(conn, channel, title: str, start_ts: int, end_ts: int) -> int | None:
+    """Schedule a recording; ``None`` if this channel is already set to record that time."""
+    dup = conn.execute("SELECT 1 FROM recordings WHERE channel_id=? AND status IN ('scheduled','recording') "
+                       "AND start_ts<? AND end_ts>?", (channel["id"], int(end_ts), int(start_ts))).fetchone()
+    if dup:
+        return None
+    return conn.execute(
+        "INSERT INTO recordings (channel_id, channel_name, title, start_ts, end_ts, created_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (channel["id"], channel["name"], title, int(start_ts), int(end_ts), int(time.time()))).lastrowid
+
+
+def get_recording(conn, rec_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM recordings WHERE id=?", (rec_id,)).fetchone()
+
+
+def list_recordings(conn) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT * FROM recordings ORDER BY
+             CASE status WHEN 'recording' THEN 0 WHEN 'scheduled' THEN 1 ELSE 2 END,
+             CASE WHEN status='scheduled' THEN start_ts ELSE -start_ts END""").fetchall()
+
+
+def recordings_to_start(conn, now: int, pre_s: int = 60) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM recordings WHERE status='scheduled' AND start_ts-?<=? AND end_ts>?",
+                        (pre_s, now, now)).fetchall()
+
+
+def expire_missed_recordings(conn, now: int) -> None:
+    conn.execute("UPDATE recordings SET status='failed', error='Missed (xlab-tv was not running)' "
+                 "WHERE status='scheduled' AND end_ts<=?", (now,))
+
+
+def set_recording_status(conn, rec_id: int, status: str, path: str | None = None,
+                         error: str | None = None) -> None:
+    conn.execute("UPDATE recordings SET status=?, path=COALESCE(?, path), error=? WHERE id=?",
+                 (status, path, error, rec_id))
+
+
+def set_recording_end(conn, rec_id: int, end_ts: int) -> None:
+    conn.execute("UPDATE recordings SET end_ts=? WHERE id=?", (int(end_ts), rec_id))
+
+
+def delete_recording(conn, rec_id: int) -> None:
+    conn.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
+
+
+def recording_for(conn, channel_id: int, start_ts: int) -> sqlite3.Row | None:
+    """A scheduled/active recording of this channel covering ``start_ts``."""
+    return conn.execute("SELECT * FROM recordings WHERE channel_id=? AND status IN ('scheduled','recording') "
+                        "AND start_ts<=? AND end_ts>? ORDER BY start_ts LIMIT 1",
+                        (channel_id, int(start_ts), int(start_ts))).fetchone()
 
 
 def max_catchup_days(conn) -> int:

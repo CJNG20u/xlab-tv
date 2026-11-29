@@ -44,6 +44,8 @@ from .overlays.common import LogoCache, contains, fmt_time, label, now_next, str
 from .overlays.info_banner import InfoBanner  # noqa: E402
 from .overlays.number_osd import NumberOSD  # noqa: E402
 from .player import Player  # noqa: E402
+from .recorder import Recorder  # noqa: E402
+from .recorder import default_dir as default_record_dir  # noqa: E402
 from .remote_input import Action, RemoteInput  # noqa: E402
 from .views import CSS as VIEWS_CSS  # noqa: E402
 from .views.common import PIP_RECT, fmt_clock  # noqa: E402
@@ -150,6 +152,9 @@ class XlabWindow(Adw.ApplicationWindow):
         self.sleep_minutes = 0
         self.apply_player_settings()
         GLib.timeout_add_seconds(30, self._auto_refresh)
+        self.recorder = Recorder(self.conn, lambda: db.get_setting(self.conn, "record_dir"),
+                                 on_change=lambda m: self.toast(m, 4))
+        GLib.timeout_add_seconds(10, self._schedule_tick)
         GLib.timeout_add_seconds(15 * 60, self._auto_refresh_tick)
 
     # -- settings ------------------------------------------------------------ #
@@ -168,6 +173,7 @@ class XlabWindow(Adw.ApplicationWindow):
             hwdec=self.setting("hwdec", "auto-copy-safe"),
             buffer_mb=self.setting("buffer_mb", 64),
             audio_delay_ms=self.setting("audio_delay_ms", 0),
+            timeshift_min=self.setting("timeshift_min", 0),
         )
 
     def open_hidden_items(self):
@@ -178,6 +184,102 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def open_settings(self):
         dlg = SettingsDialog(self)
+        dlg.connect("closed", lambda *_: self._check_focus_soon())
+        dlg.present(self)
+        self._check_focus_soon()
+
+    # -- reminders & recordings ------------------------------------------------ #
+
+    def _schedule_tick(self):
+        try:
+            self.recorder.tick()
+            self._check_reminders()
+        except Exception:  # never let the timer die
+            log.exception("schedule tick failed")
+        return GLib.SOURCE_CONTINUE
+
+    def _check_reminders(self):
+        now = int(time.time())
+        db.prune_reminders(self.conn, now)
+        switch = self.setting("reminder_action", "ask") == "switch"
+        for r in db.due_reminders(self.conn, now):
+            ch = db.get_channel(self.conn, r["channel_id"])
+            if ch is None:
+                db.mark_reminder(self.conn, r["id"], 2)
+                continue
+            if switch:
+                if r["start_ts"] > now and r["notified"] == 0:
+                    self.toast(f'In 1 minute: {r["title"]} — switching to {ch["name"]}', 8)
+                    db.mark_reminder(self.conn, r["id"], 1)
+                elif r["start_ts"] <= now:
+                    db.mark_reminder(self.conn, r["id"], 2)
+                    self.watch_channel(ch)
+                    self.toast(f'Reminder: {r["title"]}', 4)
+            elif r["notified"] == 0:
+                db.mark_reminder(self.conn, r["id"], 2)
+                self._reminder_dialog(r, ch)
+
+    def _reminder_dialog(self, r, ch):
+        mins = max(0, (r["start_ts"] - int(time.time()) + 59) // 60)
+        when = "now" if mins == 0 else f"in {mins} minute{'s' * (mins != 1)}"
+        dlg = Adw.AlertDialog(heading=r["title"], body=f'Starts {when} on {ch["name"]} '
+                              f'({fmt_time(r["start_ts"])} – {fmt_time(r["end_ts"])})')
+        dlg.add_response("dismiss", "Dismiss")
+        dlg.add_response("watch", "Watch")
+        dlg.set_response_appearance("watch", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("watch")
+        dlg.set_close_response("dismiss")
+        dlg.connect("response", lambda _d, resp: resp == "watch" and self.watch_channel(ch))
+        dlg.connect("closed", lambda *_: self._check_focus_soon())
+        dlg.present(self)
+
+    def watch_channel(self, ch):
+        """Jump to a channel from anywhere (reminders): leave movies / guide / menus."""
+        if self.mode in ("vod", "recording", "catchup", "timeshift"):
+            self.stop_media(reopen=False)
+        for layer in (self.menu, self.guide, self.vod, self.drawer):
+            if layer.is_open():
+                layer.close()
+        key = ch["category_id"] if ch["category_id"] is not None else ALL
+        self.tune(ch, None, key, channels_for(self.conn, key))
+
+    def toggle_reminder(self, ch, title: str, start: int, end: int):
+        if db.has_reminder(self.conn, ch["id"], start):
+            db.delete_reminder(self.conn, ch["id"], start)
+            self.toast(f"Reminder removed: {title}", 2)
+        else:
+            db.add_reminder(self.conn, ch["id"], title, start, end)
+            self.toast(f"Reminder set: {title} at {fmt_time(start)}", 3)
+        self.guide.reload()
+
+    def toggle_recording(self, ch, title: str, start: int, end: int):
+        """Schedule (or cancel / stop) recording a programme; ``start <= now`` records now."""
+        existing = db.recording_for(self.conn, ch["id"], max(start, int(time.time())))
+        if existing is not None:
+            self.recorder.stop(existing["id"])
+            self.toast(("Recording stopped: " if existing["status"] == "recording" else "Recording cancelled: ")
+                       + existing["title"], 3)
+        elif not Recorder.available():
+            self.toast("Recording needs ffmpeg — run xlab-tv-setup-codecs", 5)
+            return
+        else:
+            db.add_recording(self.conn, ch, title, start, end)
+            if start <= time.time() + 60:
+                self.recorder.tick()
+            else:
+                self.toast(f"Will record {title} at {fmt_time(start)}", 3)
+        self.guide.reload()
+
+    def record_now(self, ch):
+        cur, _nxt = now_next(self.conn, ch)
+        now = int(time.time())
+        if cur is not None:
+            self.toggle_recording(ch, cur["title"], now, cur["end_ts"])
+        else:
+            self.toggle_recording(ch, f'{ch["name"]} {time.strftime("%H:%M")}', now, now + 3600)
+
+    def open_recordings(self):
+        dlg = RecordingsDialog(self)
         dlg.connect("closed", lambda *_: self._check_focus_soon())
         dlg.present(self)
         self._check_focus_soon()
@@ -357,6 +459,8 @@ class XlabWindow(Adw.ApplicationWindow):
             on_tune=self._tune_from_guide,
             on_fullscreen=self.close_guide,
             on_catchup=self.play_catchup,
+            on_remind=self.toggle_reminder,
+            on_record=self.toggle_recording,
             on_nav=self._on_nav,
             on_closed=self._on_view_closed,
             toast=lambda t: self.toast(t, 3),
@@ -477,7 +581,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _on_playback_error(self, _p, msg):
         self._play_failed = True
-        if self.mode in ("vod", "catchup") and self.media is not None:
+        if self.mode in ("vod", "catchup", "recording", "timeshift") and self.media is not None:
             self.toast(f"{self.media.title}: {msg}")
             self.stop_media()
             return
@@ -488,13 +592,13 @@ class XlabWindow(Adw.ApplicationWindow):
         self.guide.set_playing()
 
     def _on_eof(self, _p):
-        if self.mode in ("vod", "catchup") and self.media is not None:
+        if self.mode in ("vod", "catchup", "recording", "timeshift") and self.media is not None:
             self.stop_media(finished=True)
 
     # -- TV Guide ------------------------------------------------------------- #
 
     def open_guide(self):
-        if self.mode == "vod":
+        if self.mode in ("vod", "recording", "timeshift"):
             self.stop_media(reopen=False)
             self._resume_live()
         self.vod.close()
@@ -536,6 +640,35 @@ class XlabWindow(Adw.ApplicationWindow):
         self.osd.set_media(self.media.title, self.media.subtitle)
         self.osd.show()
 
+    def start_timeshift(self):
+        """Pause live TV; ◀▶ then rewind / skip inside the buffer, BACK jumps to live."""
+        ch = self.current
+        self._end_media()
+        self.mode = "timeshift"
+        self.media = PlayRequest(ch["stream_url"], ch["name"], "Timeshift", ch["id"], "", 0)
+        self.banner.hide()
+        if not self.player.is_paused():
+            self.player.toggle_pause()
+        self.osd.set_media(ch["name"], "Timeshift  ·  live TV is paused", live=True)
+        self.osd.show()
+
+    def play_recording(self, rec):
+        if not rec["path"] or not os.path.exists(rec["path"]):
+            self.toast("Recording file not found", 3)
+            return
+        self.guide.close()
+        self.vod.close()
+        self.drawer.close()
+        self.banner.hide()
+        self._end_media()
+        self.mode = "recording"
+        self.media = PlayRequest(rec["path"], rec["title"], rec["channel_name"], rec["channel_id"] or 0, "", 0)
+        self.player.set_pip(None)
+        self._play(rec["path"])
+        self.osd.set_media(rec["title"], f'{rec["channel_name"]}  ·  '
+                           + time.strftime("%a %d %b %H:%M", time.localtime(rec["start_ts"])))
+        self.osd.show()
+
     def play_media(self, req: PlayRequest):
         """Play a movie / episode full screen (from the browser)."""
         self._end_media()
@@ -549,6 +682,12 @@ class XlabWindow(Adw.ApplicationWindow):
         self._save_timer = GLib.timeout_add_seconds(PROGRESS_SAVE_S, self._save_progress)
 
     def _media_position(self):
+        if self.mode == "timeshift":
+            rng = self.player.buffered_range()
+            pos = self.player.time_pos()
+            if rng and pos is not None:
+                return pos - rng[0], rng[1] - rng[0], self.player.is_paused()
+            return None, None, self.player.is_paused()
         return self.player.time_pos(), self.player.duration(), self.player.is_paused()
 
     def _save_progress(self, final: bool = False) -> bool:
@@ -592,6 +731,11 @@ class XlabWindow(Adw.ApplicationWindow):
         elif mode == "catchup":
             self._resume_live()
             self.open_guide()
+        elif mode == "timeshift":
+            self._resume_live()        # BACK = jump to live again
+        elif mode == "recording":
+            self._resume_live()
+            self.open_recordings()
         self._check_focus_soon()
 
     def _resume_live(self):
@@ -685,7 +829,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self.banner.hide()
         self.osd.hide()
         self.player.set_pip(None)
-        if self.mode in ("live", "catchup"):
+        if self.mode in ("live", "catchup", "recording", "timeshift"):
             self._end_media()
             self.mode = None
             self.player.stop()
@@ -734,6 +878,9 @@ class XlabWindow(Adw.ApplicationWindow):
         items.append(track_item("audio"))
         idx["subtitles"] = len(items)
         items.append(track_item("subtitles"))
+        rec = db.recording_for(self.conn, channel["id"], int(time.time()))
+        items.append(MenuItem("Stop Recording" if rec is not None and rec["status"] == "recording"
+                              else "Record Now", lambda: self.record_now(channel)))
         items.append(MenuItem("Rename Channel", lambda: self._rename_channel(channel)))
         items.append(MenuItem("Add to Group…", lambda: self._group_picker(channel)))
         gkey = self.drawer.cat_key if self.drawer.is_open() else self.zap_key
@@ -1087,7 +1234,7 @@ class XlabWindow(Adw.ApplicationWindow):
                 self.open_guide()
                 return True
             return self.drawer.handle(action, digit) or self._media_action(action, digit) or True
-        if self.mode in ("vod", "catchup"):
+        if self.mode in ("vod", "catchup", "recording", "timeshift"):
             return self._playback_action(action, digit)
         if self.banner.pills_focused() and self.banner.handle(action):
             return True
@@ -1110,6 +1257,8 @@ class XlabWindow(Adw.ApplicationWindow):
                     self.open_channel_menu(self.current, self.current_number)
             case Action.RECALL:
                 self.recall()
+            case Action.PLAY_PAUSE if self.player.timeshift_min > 0 and self.current is not None:
+                self.start_timeshift()
             case Action.DPAD_UP | Action.DPAD_RIGHT | Action.CH_UP:
                 self.zap(1)
             case Action.DPAD_DOWN:
@@ -1133,8 +1282,8 @@ class XlabWindow(Adw.ApplicationWindow):
         return True
 
     def _playback_action(self, action: Action, digit: int | None) -> bool:
-        """Full-screen movie / episode / catch-up: seek, pause, BACK to where we came from."""
-        vod = self.mode == "vod"
+        """Full-screen movie / episode / catch-up / recording / timeshift: seek, pause, BACK out."""
+        vod = self.mode in ("vod", "recording")
         match action:
             case Action.OK_SHORT | Action.PLAY_PAUSE:
                 self.player.toggle_pause()
@@ -1199,6 +1348,7 @@ class XlabWindow(Adw.ApplicationWindow):
     def _on_close(self, *_):
         if self.mode == "vod":
             self._save_progress(final=True)
+        self.recorder.shutdown()
         self.remote.close()
         self.player.shutdown()
         return False
@@ -1214,6 +1364,8 @@ BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (1
                   (400, "Very large (400 MB)"))
 DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
 REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
+TIMESHIFT_CHOICES = ((0, "Off"), (30, "30 minutes"), (60, "1 hour"), (120, "2 hours"))
+REMINDER_CHOICES = (("ask", "Ask me"), ("switch", "Switch channel automatically"))
 LOGO_CHOICES = (("missing", "Only when the playlist has none"), ("always", "Always (replace playlist logos)"),
                 ("off", "Off"))
 SLEEP_CHOICES = ((0, "Off"), (15, "15 minutes"), (30, "30 minutes"), (45, "45 minutes"),
@@ -1240,6 +1392,10 @@ class SettingsDialog(Adw.PreferencesDialog):
             if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Hidden channels & groups", activatable=True)
         hidden.connect("activated", lambda *_: self._open_hidden())
         general.add(hidden)
+        recs = Adw.ButtonRow(title="Recordings", end_icon_name="go-next-symbolic") \
+            if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Recordings", activatable=True)
+        recs.connect("activated", lambda *_: self._open_recordings())
+        general.add(recs)
         self._combo(general, "Refresh playlists & guide", "Re-download automatically in the background",
                     REFRESH_CHOICES, win.setting("auto_refresh_h", 0), self._set_refresh)
         left = int((win.sleep_until - time.time()) // 60) + 1 if win.sleep_until else 0
@@ -1247,6 +1403,19 @@ class SettingsDialog(Adw.PreferencesDialog):
             general, "Sleep timer",
             f"Stops in about {left} min" if left > 0 else "Stop playback after a while",
             SLEEP_CHOICES, win.sleep_minutes if left > 0 else 0, self._set_sleep)
+
+        rec = Adw.PreferencesGroup(title="Timeshift, reminders & recording",
+                                   description="Hold OK on a show in the TV Guide to set a reminder or record")
+        page.add(rec)
+        self._combo(rec, "Timeshift", "Press Play/Pause on live TV to pause and rewind (next channel)",
+                    TIMESHIFT_CHOICES, win.setting("timeshift_min", 0), lambda v: self._set("timeshift_min", v))
+        self._combo(rec, "When a reminder is due", None, REMINDER_CHOICES,
+                    win.setting("reminder_action", "ask"), lambda v: db.set_setting(win.conn, "reminder_action", v))
+        self.rec_dir = Adw.EntryRow(title="Recording folder (local, USB or mounted network share)",
+                                    show_apply_button=True)
+        self.rec_dir.set_text(win.setting("record_dir", "") or default_record_dir())
+        self.rec_dir.connect("apply", lambda r: self._set_rec_dir(r.get_text().strip()))
+        rec.add(self.rec_dir)
 
         guide = Adw.PreferencesGroup(title="Guide & logos",
                                      description="Applied the next time playlists refresh")
@@ -1292,6 +1461,19 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.win.set_sleep_timer(minutes)
         self.sleep_row.set_subtitle(f"Stops in {minutes} min" if minutes else "Stop playback after a while")
 
+    def _set_rec_dir(self, folder: str):
+        path = os.path.expanduser(folder or default_record_dir())
+        try:
+            os.makedirs(path, exist_ok=True)
+            ok = os.access(path, os.W_OK)
+        except OSError:
+            ok = False
+        if not ok:
+            self.add_toast(Adw.Toast(title="Can't write to that folder", timeout=3))
+            return
+        db.set_setting(self.win.conn, "record_dir", folder)
+        self.add_toast(Adw.Toast(title="Recording folder saved", timeout=2))
+
     def _set_logo_dir(self, folder: str):
         if folder and not os.path.isdir(os.path.expanduser(folder)):
             self.add_toast(Adw.Toast(title="Folder not found", timeout=2))
@@ -1303,6 +1485,10 @@ class SettingsDialog(Adw.PreferencesDialog):
             self.add_toast(Adw.Toast(title=f"{n} channel logos from folder", timeout=3))
             self.win._after_edit()
 
+    def _open_recordings(self):
+        self.close()
+        GLib.idle_add(lambda: self.win.open_recordings() and False)
+
     def _open_hidden(self):
         self.close()
         GLib.idle_add(lambda: self.win.open_hidden_items() and False)
@@ -1310,6 +1496,119 @@ class SettingsDialog(Adw.PreferencesDialog):
     def _open_playlists(self):
         self.close()
         GLib.idle_add(lambda: self.win.open_playlist_manager() and False)
+
+
+class RecordingsDialog(Adw.PreferencesDialog):
+    """Recording now, scheduled, finished; plus upcoming reminders. OK on a row acts on it."""
+
+    STATUS = {"recording": "● Recording", "scheduled": "Scheduled", "done": "Recorded",
+              "failed": "Failed", "cancelled": "Cancelled"}
+
+    def __init__(self, win: XlabWindow):
+        super().__init__(title="Recordings")
+        self.win = win
+        self.set_search_enabled(False)
+        page = Adw.PreferencesPage()
+        self.add(page)
+        self.g_active = Adw.PreferencesGroup(title="Recording & scheduled")
+        self.g_done = Adw.PreferencesGroup(title="Recorded")
+        self.g_rem = Adw.PreferencesGroup(title="Reminders")
+        for g in (self.g_active, self.g_done, self.g_rem):
+            page.add(g)
+        self._rows: list = []
+        self._fill()
+        self._timer = GLib.timeout_add_seconds(10, self._tick)
+        self.connect("closed", lambda *_: GLib.source_remove(self._timer))
+
+    def _tick(self):
+        self._fill()
+        return GLib.SOURCE_CONTINUE
+
+    def _fill(self):
+        for g, row in self._rows:
+            g.remove(row)
+        self._rows.clear()
+        conn = self.win.conn
+        active = done = 0
+        for r in db.list_recordings(conn):
+            when = time.strftime("%a %d %b %H:%M", time.localtime(r["start_ts"])) + f' – {fmt_time(r["end_ts"])}'
+            sub = f'{self.STATUS[r["status"]]}  ·  {r["channel_name"]}  ·  {when}'
+            if r["status"] == "failed" and r["error"]:
+                sub += f'  ·  {r["error"]}'
+            if r["status"] in ("recording", "scheduled"):
+                active += 1
+                label_ = "Stop" if r["status"] == "recording" else "Cancel"
+                self._add(self.g_active, r["title"], sub, [(label_, lambda r=r: self._stop(r))])
+            else:
+                done += 1
+                buttons = []
+                if r["status"] == "done" and r["path"] and os.path.exists(r["path"]):
+                    size = os.path.getsize(r["path"]) / 1e9
+                    sub += f"  ·  {size:.1f} GB"
+                    buttons.append(("Play", lambda r=r: self._play(r)))
+                buttons.append(("Delete", lambda r=r: self._delete(r)))
+                self._add(self.g_done, r["title"], sub, buttons)
+        if not active:
+            self._add(self.g_active, "Nothing recording", "Hold OK on a channel → Record Now, "
+                      "or on a show in the TV Guide → Record", [])
+        if not done:
+            self._add(self.g_done, "No recordings yet", None, [])
+        rems = db.list_reminders(conn)
+        for r in rems:
+            when = time.strftime("%a %d %b %H:%M", time.localtime(r["start_ts"]))
+            self._add(self.g_rem, r["title"], f'{r["channel_name"]}  ·  {when}',
+                      [("Remove", lambda r=r: (db.delete_reminder(conn, r["channel_id"], r["start_ts"]),
+                                               self._fill()))])
+        if not rems:
+            self._add(self.g_rem, "No reminders", "Hold OK on an upcoming show in the TV Guide → Remind me", [])
+
+    def _add(self, group, title, subtitle, buttons):
+        row = Adw.ActionRow(title=GLib.markup_escape_text(title))
+        if subtitle:
+            row.set_subtitle(GLib.markup_escape_text(subtitle))
+        for i, (text, cb) in enumerate(buttons):
+            b = Gtk.Button(label=text, valign=Gtk.Align.CENTER)
+            if text == "Delete":
+                b.add_css_class("destructive-action")
+            b.connect("clicked", lambda *_, cb=cb: cb())
+            row.add_suffix(b)
+            if i == 0:
+                row.set_activatable_widget(b)
+        group.add(row)
+        self._rows.append((group, row))
+
+    def _stop(self, r):
+        self.win.recorder.stop(r["id"])
+        self._fill()
+
+    def _play(self, r):
+        self.close()
+        GLib.idle_add(lambda: self.win.play_recording(r) and False)
+
+    def _delete(self, r):
+        has_file = bool(r["path"] and os.path.exists(r["path"]))
+        dlg = Adw.AlertDialog(heading=f'Delete “{r["title"]}”?',
+                              body="The video file is deleted from disk. This can't be undone." if has_file
+                              else "The entry is removed from the list.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def on_resp(_d, resp):
+            if resp != "delete":
+                return
+            if has_file:
+                try:
+                    os.remove(r["path"])
+                except OSError as e:
+                    self.add_toast(Adw.Toast(title=f"Couldn't delete: {e.strerror}", timeout=3))
+                    return
+            db.delete_recording(self.win.conn, r["id"])
+            self._fill()
+        dlg.connect("response", on_resp)
+        dlg.present(self)
 
 
 class HiddenItemsDialog(Adw.PreferencesDialog):
