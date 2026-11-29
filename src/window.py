@@ -1,4 +1,4 @@
-"""10-foot TV shell: full-window video with TiviMate-style D-pad overlays.
+"""10-foot TV shell: full-window video with D-pad overlays.
 
 Layers, bottom to top (all inside one ``Gtk.Overlay``):
 
@@ -210,7 +210,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self._check_focus_soon()
 
     def open_settings(self, section: str | None = None):
-        """TiviMate-style settings panel on the right; the video keeps playing."""
+        """Settings panel on the right; the video keeps playing."""
         if self._needs_pin("lock_settings"):
             self.require_pin(lambda: self.open_settings(section), "Settings are locked")
             return
@@ -1815,7 +1815,7 @@ class XlabWindow(Adw.ApplicationWindow):
                         n = parsers.import_m3u(conn, playlist_id, parsers.load_m3u(pl["url"]))
                     except parsers.PlaylistHTTPError:
                         # get.php links from Xtream panels: the panel may block M3U downloads
-                        # (e.g. HTTP 884) but still serve player_api.php, like TiviMate uses.
+                        # (e.g. HTTP 884) but still serve player_api.php, which most players use.
                         login = parsers.xtream_login_from_url(pl["url"])
                         if not login:
                             raise
@@ -1939,21 +1939,21 @@ class XlabWindow(Adw.ApplicationWindow):
         if mapped != "default":
             self.run_mapped(mapped)
             return True
-        tivimate = self.setting("remote_layout", "tivimate") == "tivimate"
+        modern = self.setting("remote_layout", "modern") != "classic"
         match action:
             case Action.GUIDE:
                 self.open_guide()
-            case Action.OK_SHORT if tivimate:
-                # TiviMate: OK shows the info banner, OK again opens the channel list.
+            case Action.OK_SHORT if modern:
+                # Modern: OK shows the info banner, OK again opens the channel list.
                 if self.banner.is_visible() or self.current is None:
                     self.banner.hide()
                     self.drawer.open()
                 else:
                     self._show_banner()
-            case Action.DPAD_LEFT if tivimate:
+            case Action.DPAD_LEFT if modern:
                 self.banner.hide()
                 self.open_guide()
-            case Action.DPAD_DOWN if tivimate:
+            case Action.DPAD_DOWN if modern:
                 # ▼ banner → ▼ recently watched → ▼ quick actions
                 if self.banner.is_visible():
                     self.banner.focus_pills()

@@ -7,7 +7,7 @@ app explicitly claims them (e.g. channel zapping while the video is fullscreen).
 
 OK/Select is special: the press is always swallowed so we can time it. Release
 before ``LONG_PRESS_MS`` → ``OK_SHORT``; still held at ``LONG_PRESS_MS`` →
-``OK_LONG`` (fired while held, like TiviMate's context menu), and the eventual
+``OK_LONG`` (fired while held, opens the context menu), and the eventual
 release is ignored.
 """
 

@@ -1,4 +1,4 @@
-"""TiviMate-style left drawer: nav rail · categories · channels, driven only by the D-pad.
+"""Left drawer: nav rail · categories · channels, driven only by the D-pad.
 
 Focus model
 -----------
@@ -910,7 +910,7 @@ class ChannelDrawer(Gtk.Revealer):
                 self._on_media(ch)
             return
         if self._searching:
-            # Zap within the channel's own group, like TiviMate does after a search.
+            # Zap within the channel's own group after a search.
             key = ch["category_id"] if ch["category_id"] is not None else ALL
             rows = channels_for(self.conn, key)
         else:

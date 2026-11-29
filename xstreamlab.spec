@@ -121,10 +121,10 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 - Parental PIN and locks, profiles (incl. restricted kids profile), backup and restore
 
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.2.1-1
-- Settings as a TiviMate-style right panel with sections; Appearance options
+- Settings as a right-side panel with sections; Appearance options
 
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.2.0-1
-- TiviMate remote layout, recently watched strip, more quick actions, My List, Recordings in menu
+- Modern remote layout, recently watched strip, more quick actions, My List, Recordings in menu
 
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.9-1
 - Reminders (ask or auto-switch), recording with ffmpeg (now / scheduled), timeshift

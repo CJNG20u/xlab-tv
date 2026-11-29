@@ -27,7 +27,6 @@ HTTP_TIMEOUT = 30
 # such as 884. When that happens we retry with agents of popular players and keep
 # whichever one the host accepted for later requests.
 FALLBACK_USER_AGENTS = (
-    "TiviMate/5.1.6 (Android 12)",
     "VLC/3.0.20 LibVLC/3.0.20",
     "okhttp/4.12.0",
 )
@@ -87,7 +86,7 @@ def xtream_login_from_url(url: str) -> tuple[str, str, str] | None:
     """``http://h:8080/get.php?username=u&password=p&type=m3u_plus`` -> (server, user, pass).
 
     Lets an M3U link from an Xtream panel be imported through ``player_api.php``
-    (what TiviMate does), which panels rarely block.
+    (as popular IPTV players do), which panels rarely block.
     """
     parts = urllib.parse.urlsplit(url.strip())
     if not parts.scheme.startswith("http") or not parts.path.lower().endswith("get.php"):

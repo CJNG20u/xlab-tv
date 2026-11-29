@@ -16,7 +16,7 @@ DEFAULT_PANEL = (16, 20, 28)
 
 ACCENTS = (
     ("#1E90FF", "Blue"),
-    ("#4F7CAC", "Slate blue (TiviMate)"),
+    ("#4F7CAC", "Slate blue"),
     ("#14A3A3", "Teal"),
     ("#2EB872", "Green"),
     ("#8E6CEF", "Purple"),
@@ -25,7 +25,7 @@ ACCENTS = (
 )
 BACKGROUNDS = (
     ("midnight", "Midnight blue", (11, 14, 20), (16, 20, 28)),
-    ("slate", "Dark slate (TiviMate)", (30, 36, 43), (37, 44, 52)),
+    ("slate", "Dark slate", (30, 36, 43), (37, 44, 52)),
     ("charcoal", "Charcoal", (18, 18, 18), (26, 26, 26)),
     ("oled", "Pure black (OLED)", (0, 0, 0), (10, 10, 10)),
 )

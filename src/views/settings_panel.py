@@ -1,4 +1,4 @@
-"""TiviMate-style Settings: a panel that slides in from the right over the playing video.
+"""Settings: a panel that slides in from the right over the playing video.
 
 The first page lists the sections (General, Playlists, EPG, Appearance, Playback,
 Remote control, Recording & reminders); OK opens one, BACK goes back a page and
@@ -29,7 +29,7 @@ BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (1
                   (400, "Very large (400 MB)"))
 DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
 REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
-LAYOUT_CHOICES = (("tivimate", "TiviMate"), ("classic", "Classic"))
+LAYOUT_CHOICES = (("modern", "Modern"), ("classic", "Classic"))
 TIMESHIFT_CHOICES = ((0, "Off"), (30, "30 minutes"), (60, "1 hour"), (120, "2 hours"))
 REMINDER_CHOICES = (("ask", "Ask me"), ("switch", "Switch channel automatically"))
 LOGO_CHOICES = (("missing", "Only when the playlist has none"), ("always", "Always (replace playlist logos)"),
@@ -300,9 +300,9 @@ class SettingsPanel(Gtk.Revealer):
 
     def _build_remote(self, prefs):
         g = self._group(prefs, None,
-                        "TiviMate: OK info banner · OK again channel list · ◀ TV Guide · ▼ recent & quick "
+                        "Modern: OK info banner · OK again channel list · ◀ TV Guide · ▼ recent & quick "
                         "actions · ▲ / CH± change channel.\nClassic: OK / ◀ channel list · ▲▼ change channel.")
-        self._combo(g, "Button layout", None, LAYOUT_CHOICES, self._setting("remote_layout", "tivimate"),
+        self._combo(g, "Button layout", None, LAYOUT_CHOICES, "classic" if self._setting("remote_layout", "modern") == "classic" else "modern",
                     lambda v: self._save("remote_layout", v))
         g2 = self._group(prefs, "Buttons on live TV", "Give a button another job while watching. Menus, "
                          "the TV Guide and Movies keep the normal buttons.")

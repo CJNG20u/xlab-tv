@@ -1,4 +1,4 @@
-"""Translucent live-TV overlays (TiviMate-style), all driven by the D-pad."""
+"""Translucent live-TV overlays, all driven by the D-pad."""
 
 from . import channel_drawer, info_banner, number_osd
 
