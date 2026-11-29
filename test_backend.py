@@ -1,6 +1,7 @@
 """Backend tests for xlab-tv: schema, M3U, XMLTV, Xtream (against a local fake panel)."""
 
 import gzip
+import io
 import json
 import os
 import sqlite3
@@ -139,7 +140,8 @@ class BackendTest(unittest.TestCase):
             self.assertIn(t, names)
         cols = lambda t: [r[1] for r in self.conn.execute(f"PRAGMA table_info({t})")]
         self.assertEqual(cols("playlists"), ["id", "name", "type", "url", "username", "password",
-                                             "epg_url", "last_updated"])
+                                             "epg_url", "last_updated", "provider_epg_url",
+                                             "epg_offset_min"])
         for c in ("id", "playlist_id", "external_id", "name", "type", "position", "hidden"):
             self.assertIn(c, cols("categories"))
         for c in ("id", "playlist_id", "category_id", "external_id", "name", "stream_url", "logo_url",
@@ -189,7 +191,8 @@ class BackendTest(unittest.TestCase):
         news = db.list_channels(self.conn, cats[1]["id"])
         self.assertEqual([c["name"] for c in news], ["CNN, International", "Café Télé"])
         pl = db.get_playlist(self.conn, pid)
-        self.assertEqual(pl["epg_url"], "http://example.com/guide.xml.gz")
+        self.assertEqual(pl["provider_epg_url"], "http://example.com/guide.xml.gz")
+        self.assertEqual(db.epg_sources(pl), ["http://example.com/guide.xml.gz"])
         self.assertIsNotNone(pl["last_updated"])
 
         # Prefix + diacritic-insensitive search.
@@ -315,7 +318,7 @@ class BackendTest(unittest.TestCase):
                          ("101", f"{host}/movie/user/p%40ss%2Fword/101.mkv"))
         self.assertEqual([c["name"] for c in db.list_categories(self.conn, pid, "live")],
                          ["Sports", "Movies 24/7"])
-        self.assertEqual(db.get_playlist(self.conn, pid)["epg_url"],
+        self.assertEqual(db.get_playlist(self.conn, pid)["provider_epg_url"],
                          f"{host}/xmltv.php?username=user&password=p%40ss%2Fword")
         self.assertEqual([r["name"] for r in db.search_channels(self.conn, "die", stream_type="vod")],
                          ["Die Hard"])
@@ -580,3 +583,61 @@ class EditingTest(unittest.TestCase):
         self.assertTrue({"custom_name", "orig_name"} <= cols)
         self.assertEqual(db.list_groups(conn), [])
         conn.close()
+
+
+class GuideSourcesTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.conn = db.connect(Path(self.d.name) / "t.db")
+
+    def tearDown(self):
+        self.conn.close()
+        self.d.cleanup()
+
+    def test_split_urls_and_sources(self):
+        self.assertEqual(db.split_urls("http://a/x.xml, http://b/y.xml.gz;https://c/z?a=1,2\n/home/u/g.xml"),
+                         ["http://a/x.xml", "http://b/y.xml.gz", "https://c/z?a=1,2", "/home/u/g.xml"])
+        pid = db.add_playlist(self.conn, "P", "m3u", "u", epg_url="http://mine/g.xml http://p/g.xml",
+                              epg_offset_min=-60)
+        db.touch_playlist(self.conn, pid, "http://p/g.xml")
+        pl = db.get_playlist(self.conn, pid)
+        self.assertEqual(db.epg_sources(pl), ["http://mine/g.xml", "http://p/g.xml"])
+        self.assertEqual(pl["epg_offset_min"], -60)
+        db.update_playlist(self.conn, pid, "P", "m3u", "u", None, None, None)  # offset kept
+        self.assertEqual(db.get_playlist(self.conn, pid)["epg_offset_min"], -60)
+
+    def test_m3u_keeps_every_advertised_guide(self):
+        pl = parsers.parse_m3u('#EXTM3U url-tvg="http://a/1.xml,http://b/2.xml"\n#EXTINF:-1,X\nhttp://s/x\n')
+        self.assertEqual(db.split_urls(pl.epg_url), ["http://a/1.xml", "http://b/2.xml"])
+
+    def test_offset_and_logos(self):
+        pid = db.add_playlist(self.conn, "P", "m3u", "u")
+        with db.transaction(self.conn):
+            m = db.sync_categories(self.conn, pid, "live", [("n", "News")])
+            db.sync_channels(self.conn, pid, "live", [
+                {"external_id": "1", "category_id": m["n"], "name": "BBC One", "stream_url": "s1",
+                 "epg_channel_id": "bbc1.uk"},
+                {"external_id": "2", "category_id": m["n"], "name": "CNN", "stream_url": "s2",
+                 "epg_channel_id": "cnn.us", "logo_url": "http://own/cnn.png"},
+                {"external_id": "3", "category_id": m["n"], "name": "Sky Sports Main", "stream_url": "s3"}])
+        xml = (b'<tv><channel id="bbc1.uk"><icon src="http://epg/bbc.png"/></channel>'
+               b'<channel id="cnn.us"><icon src="http://epg/cnn.png"/></channel>'
+               b'<programme start="20300101120000 +0000" stop="20300101130000 +0000" channel="bbc1.uk">'
+               b'<title>News</title></programme></tv>')
+        icons: dict = {}
+        self.assertEqual(parsers.import_xmltv(self.conn, io.BytesIO(xml), offset_s=-3600, icons=icons), 1)
+        start = self.conn.execute("SELECT start_ts FROM epg_programs").fetchone()[0]
+        self.assertEqual(start, parsers.parse_xmltv_time("20300101110000 +0000"))
+        self.assertEqual(db.apply_epg_logos(self.conn, icons), 1)          # only the missing one
+        logo = lambda n: self.conn.execute("SELECT logo_url FROM channels WHERE name=?", (n,)).fetchone()[0]
+        self.assertEqual((logo("BBC One"), logo("CNN")), ("http://epg/bbc.png", "http://own/cnn.png"))
+        db.apply_epg_logos(self.conn, icons, overwrite=True)
+        self.assertEqual(logo("CNN"), "http://epg/cnn.png")
+
+        folder = Path(self.d.name) / "logos"
+        folder.mkdir()
+        (folder / "Sky Sports-Main.PNG").write_bytes(b"x")
+        (folder / "bbc1.uk.svg").write_bytes(b"x")
+        self.assertEqual(db.apply_logo_folder(self.conn, str(folder)), 2)
+        self.assertTrue(logo("Sky Sports Main").endswith("Sky Sports-Main.PNG"))
+        self.assertTrue(logo("BBC One").endswith("bbc1.uk.svg"))

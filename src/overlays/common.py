@@ -132,8 +132,12 @@ class LogoCache:
             if path.exists():
                 tex = Gdk.Texture.new_from_filename(str(path))
             else:
-                with parsers.http_open(url, timeout=10) as resp:
-                    data = resp.read(4 * 1024 * 1024)
+                if url.startswith("/") or url.startswith("file://"):   # logo folder
+                    with open(url[7:] if url.startswith("file://") else url, "rb") as f:
+                        data = f.read(4 * 1024 * 1024)
+                else:
+                    with parsers.http_open(url, timeout=10) as resp:
+                        data = resp.read(4 * 1024 * 1024)
                 loader = GdkPixbuf.PixbufLoader()
                 loader.write(data)
                 loader.close()

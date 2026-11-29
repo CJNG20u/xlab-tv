@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xlab-tv
-Version:        0.1.7
+Version:        0.1.8
 Release:        1%{?dist}
 Summary:        Native Linux 10-foot TV IPTV player
 License:        Proprietary
@@ -77,6 +77,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.8-1
+- Multiple EPG sources per playlist, guide time offset, logos from EPG or a local folder
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.7-1
 - Channel & group editing: rename, reorder, hide/unhide, custom groups
 

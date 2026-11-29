@@ -403,7 +403,7 @@ def parse_m3u(text: str) -> M3UPlaylist:
 
     epg = header.get("url-tvg") or header.get("x-tvg-url") or header.get("tvg-url")
     if epg:
-        epg = epg.split(",")[0].strip() or None  # some lists give several comma-separated guides
+        epg = " ".join(db.split_urls(epg)) or None  # some lists give several comma-separated guides
     return M3UPlaylist(entries=entries, epg_url=epg, header_attrs=header)
 
 
@@ -490,8 +490,12 @@ def _open_xmltv(source: str | os.PathLike | IO[bytes]) -> tuple[IO[bytes], list]
     return buffered, closers
 
 
-def iter_xmltv(source: str | os.PathLike | IO[bytes]):
+def iter_xmltv(source: str | os.PathLike | IO[bytes], icons: dict[str, str] | None = None,
+               offset_s: int = 0):
     """Yield ``(channel_epg_id, title, description, start_ts, end_ts)`` one programme at a time.
+
+    ``icons`` (if given) collects ``{channel id: <icon src>}``; ``offset_s`` shifts every
+    programme (for guides whose times are off by some hours).
 
     Uses ``iterparse`` and clears each element after use, so memory stays flat
     regardless of guide size.
@@ -511,10 +515,15 @@ def iter_xmltv(source: str | os.PathLike | IO[bytes]):
                 if ch and start is not None and title:
                     if stop is None or stop <= start:
                         stop = start + 1800  # unknown/invalid stop: assume 30 min
+                    start, stop = start + offset_s, stop + offset_s
                     desc = elem.findtext("desc")
                     yield ch, title.strip(), (desc.strip() or None) if desc else None, start, stop
                 root.clear()
             elif elem.tag == "channel":
+                if icons is not None:
+                    icon = elem.find("icon")
+                    if icon is not None and icon.get("src") and elem.get("id"):
+                        icons[elem.get("id")] = icon.get("src")
                 root.clear()
     finally:
         for c in closers:
@@ -522,7 +531,8 @@ def iter_xmltv(source: str | os.PathLike | IO[bytes]):
 
 
 def import_xmltv(conn, source: str | os.PathLike | IO[bytes], batch_size: int = 5000,
-                 channel_ids: set[str] | None = None, prune_before: int | None = None) -> int:
+                 channel_ids: set[str] | None = None, prune_before: int | None = None,
+                 offset_s: int = 0, icons: dict[str, str] | None = None) -> int:
     """Stream an XMLTV guide (``.xml``/``.xml.gz``, path or URL) into ``epg_programs``.
 
     All batches go into a single transaction, so readers see either the old or the
@@ -537,7 +547,7 @@ def import_xmltv(conn, source: str | os.PathLike | IO[bytes], batch_size: int = 
     # write transaction while streaming. WAL keeps readers unblocked.
     with db.transaction(conn):
         db.prune_programs(conn, cutoff)
-        for row in iter_xmltv(source):
+        for row in iter_xmltv(source, icons=icons, offset_s=offset_s):
             if row[4] < cutoff or (channel_ids is not None and row[0] not in channel_ids):
                 continue
             batch.append(row)

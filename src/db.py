@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 -- Small key/value store for UI state (last channel, volume, ...). Added in v2;
@@ -177,7 +177,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     # v4: user renames and group order, kept across playlist refreshes.
     for table, cols in (("categories", ("custom_name TEXT", "orig_name TEXT", "user_position INTEGER")),
-                        ("channels", ("custom_name TEXT", "orig_name TEXT"))):
+                        ("channels", ("custom_name TEXT", "orig_name TEXT")),
+                        # v5: guide sources — the playlist's own guide, kept apart from the
+                        # user's extra URLs, and a time offset applied when importing.
+                        ("playlists", ("provider_epg_url TEXT", "epg_offset_min INTEGER NOT NULL DEFAULT 0"))):
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for col in cols:
             if col.split()[0] not in have:
@@ -223,10 +226,12 @@ def get_channel(conn, channel_id: int) -> sqlite3.Row | None:
 # --------------------------------------------------------------------------- #
 
 def add_playlist(conn, name: str, type: str, url: str, username: str | None = None,
-                 password: str | None = None, epg_url: str | None = None) -> int:
+                 password: str | None = None, epg_url: str | None = None,
+                 epg_offset_min: int = 0) -> int:
     cur = conn.execute(
-        "INSERT INTO playlists (name, type, url, username, password, epg_url) VALUES (?,?,?,?,?,?)",
-        (name, type, url, username, password, epg_url),
+        "INSERT INTO playlists (name, type, url, username, password, epg_url, epg_offset_min) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (name, type, url, username, password, epg_url, int(epg_offset_min or 0)),
     )
     return cur.lastrowid
 
@@ -241,11 +246,13 @@ def list_playlists(conn) -> list[sqlite3.Row]:
 
 def update_playlist(conn, playlist_id: int, name: str, type: str, url: str,
                     username: str | None = None, password: str | None = None,
-                    epg_url: str | None = None) -> None:
+                    epg_url: str | None = None, epg_offset_min: int | None = None) -> None:
     """Edit a playlist's details. Channels are kept and re-synced on the next import."""
     conn.execute(
-        "UPDATE playlists SET name=?, type=?, url=?, username=?, password=?, epg_url=? WHERE id=?",
-        (name, type, url, username, password, epg_url, playlist_id),
+        "UPDATE playlists SET name=?, type=?, url=?, username=?, password=?, epg_url=?, "
+        "epg_offset_min=COALESCE(?, epg_offset_min) WHERE id=?",
+        (name, type, url, username, password, epg_url,
+         None if epg_offset_min is None else int(epg_offset_min), playlist_id),
     )
 
 
@@ -254,8 +261,9 @@ def delete_playlist(conn, playlist_id: int) -> None:
 
 
 def touch_playlist(conn, playlist_id: int, epg_url: str | None = None) -> None:
+    """Mark a playlist imported; ``epg_url`` is the guide the playlist itself advertises."""
     if epg_url:
-        conn.execute("UPDATE playlists SET last_updated=?, epg_url=COALESCE(epg_url, ?) WHERE id=?",
+        conn.execute("UPDATE playlists SET last_updated=?, provider_epg_url=? WHERE id=?",
                      (int(time.time()), epg_url, playlist_id))
     else:
         conn.execute("UPDATE playlists SET last_updated=? WHERE id=?", (int(time.time()), playlist_id))
@@ -538,6 +546,68 @@ def media_category_counts(conn, stream_type: str) -> dict[int, int]:
             "SELECT category_id, COUNT(*) FROM channels WHERE stream_type=? AND hidden=0 "
             "AND category_id IS NOT NULL GROUP BY category_id", (stream_type,))
     }
+
+
+def split_urls(text: str | None) -> list[str]:
+    """Guide URLs typed or advertised as one string: spaces, newlines, ``;`` or ``,``
+    before a new URL/path separate them."""
+    import re
+    if not text:
+        return []
+    parts = re.split(r"[\s;]+|,(?=\s*(?:[a-z]+://|/))", text.strip(), flags=re.I)
+    return [p.strip().rstrip(",") for p in parts if p.strip()]
+
+
+def epg_sources(playlist) -> list[str]:
+    """Every guide to import for a playlist: the user's URLs, then the provider's own."""
+    out: list[str] = []
+    keys = playlist.keys()
+    for u in split_urls(playlist["epg_url"]) + split_urls(
+            playlist["provider_epg_url"] if "provider_epg_url" in keys else None):
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def apply_epg_logos(conn, icons: dict[str, str], overwrite: bool = False) -> int:
+    """Use XMLTV ``<channel><icon>`` logos for live channels (only those without one,
+    unless ``overwrite``). Returns channels changed."""
+    sql = "UPDATE channels SET logo_url=? WHERE epg_channel_id=? AND stream_type='live'"
+    if not overwrite:
+        sql += " AND (logo_url IS NULL OR logo_url='')"
+    n = 0
+    for epg_id, src in icons.items():
+        if epg_id and src:
+            n += conn.execute(sql, (src, epg_id)).rowcount
+    return n
+
+
+def _logo_key(text: str) -> str:
+    import re
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def apply_logo_folder(conn, folder: str) -> int:
+    """Logos from a local folder, matched by file name against the EPG id or the channel
+    name (case, spaces and punctuation ignored): ``bbc1.uk.png``, ``BBC One.svg``."""
+    p = Path(os.path.expanduser(folder))
+    if not p.is_dir():
+        return 0
+    files: dict[str, str] = {}
+    for f in p.iterdir():
+        if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".svg", ".webp") and f.is_file():
+            files.setdefault(_logo_key(f.stem), str(f.resolve()))
+            files.setdefault(f.stem.lower(), str(f.resolve()))
+    if not files:
+        return 0
+    n = 0
+    for ch in conn.execute("SELECT id, name, epg_channel_id FROM channels WHERE stream_type='live'").fetchall():
+        epg = ch["epg_channel_id"] or ""
+        hit = files.get(epg.lower()) or files.get(_logo_key(epg)) if epg else None
+        hit = hit or files.get(_logo_key(ch["name"]))
+        if hit:
+            n += conn.execute("UPDATE channels SET logo_url=? WHERE id=?", (hit, ch["id"])).rowcount
+    return n
 
 
 def max_catchup_days(conn) -> int:

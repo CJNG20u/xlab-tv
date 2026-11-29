@@ -1012,16 +1012,34 @@ class XlabWindow(Adw.ApplicationWindow):
                         GLib.idle_add(done, f'{pl["name"]}: M3U download blocked — switched to Xtream Codes', False)
                     msg = f'{pl["name"]}: {n} channels'
                 GLib.idle_add(done, msg, False)
-                epg = db.get_playlist(conn, playlist_id)["epg_url"]
-                if epg:
+                pl = db.get_playlist(conn, playlist_id)
+                sources = db.epg_sources(pl)
+                offset_s = int(pl["epg_offset_min"] or 0) * 60
+                logo_mode = db.get_setting(conn, "epg_logos") or "missing"
+                icons: dict[str, str] = {}
+                total, failed = 0, []
+                # Keep as much past guide as the longest catch-up archive (min. 1 day).
+                keep_days = max(1, min(14, db.max_catchup_days(conn)))
+                for src in sources:
                     try:
-                        # Keep as much past guide as the longest catch-up archive (min. 1 day).
-                        keep_days = max(1, min(14, db.max_catchup_days(conn)))
-                        progs = parsers.import_xmltv(conn, epg, prune_before=int(time.time()) - keep_days * 86400)
-                        GLib.idle_add(done, f"Guide: {progs} programmes", False)
+                        total += parsers.import_xmltv(conn, src, offset_s=offset_s, icons=icons,
+                                                      prune_before=int(time.time()) - keep_days * 86400)
                     except Exception as e:  # guide failures shouldn't hide the channel import
-                        log.warning("EPG import failed: %s", e)
-                        GLib.idle_add(done, f"Guide import failed: {e}", True)
+                        log.warning("EPG import failed for %s: %s", src, e)
+                        failed.append(str(e))
+                if logo_mode != "off" and icons:
+                    with db.transaction(conn):
+                        db.apply_epg_logos(conn, icons, overwrite=logo_mode == "always")
+                folder = db.get_setting(conn, "logo_dir")
+                if folder:
+                    with db.transaction(conn):
+                        db.apply_logo_folder(conn, folder)
+                if sources:
+                    n_ok = len(sources) - len(failed)
+                    msg = f"Guide: {total} programmes" + (f" from {n_ok} sources" if len(sources) > 1 else "")
+                    GLib.idle_add(done, msg, False)
+                    if failed:
+                        GLib.idle_add(done, f"Guide import failed ({len(failed)}/{len(sources)}): {failed[0]}", True)
             except Exception as e:
                 log.exception("playlist import failed")
                 GLib.idle_add(done, f"Import failed: {e}", True)
@@ -1196,6 +1214,8 @@ BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (1
                   (400, "Very large (400 MB)"))
 DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
 REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
+LOGO_CHOICES = (("missing", "Only when the playlist has none"), ("always", "Always (replace playlist logos)"),
+                ("off", "Off"))
 SLEEP_CHOICES = ((0, "Off"), (15, "15 minutes"), (30, "30 minutes"), (45, "45 minutes"),
                  (60, "1 hour"), (90, "1½ hours"), (120, "2 hours"))
 
@@ -1227,6 +1247,17 @@ class SettingsDialog(Adw.PreferencesDialog):
             general, "Sleep timer",
             f"Stops in about {left} min" if left > 0 else "Stop playback after a while",
             SLEEP_CHOICES, win.sleep_minutes if left > 0 else 0, self._set_sleep)
+
+        guide = Adw.PreferencesGroup(title="Guide & logos",
+                                     description="Applied the next time playlists refresh")
+        page.add(guide)
+        self._combo(guide, "Channel logos from the guide", "Use logos listed in the EPG",
+                    LOGO_CHOICES, win.setting("epg_logos", "missing"),
+                    lambda v: db.set_setting(win.conn, "epg_logos", v))
+        self.logo_dir = Adw.EntryRow(title="Logo folder (e.g. ~/Pictures/logos)", show_apply_button=True)
+        self.logo_dir.set_text(win.setting("logo_dir", ""))
+        self.logo_dir.connect("apply", lambda r: self._set_logo_dir(r.get_text().strip()))
+        guide.add(self.logo_dir)
 
         play = Adw.PreferencesGroup(title="Playback",
                                     description="Try Software decoding if video is black or stutters")
@@ -1260,6 +1291,17 @@ class SettingsDialog(Adw.PreferencesDialog):
     def _set_sleep(self, minutes):
         self.win.set_sleep_timer(minutes)
         self.sleep_row.set_subtitle(f"Stops in {minutes} min" if minutes else "Stop playback after a while")
+
+    def _set_logo_dir(self, folder: str):
+        if folder and not os.path.isdir(os.path.expanduser(folder)):
+            self.add_toast(Adw.Toast(title="Folder not found", timeout=2))
+            return
+        db.set_setting(self.win.conn, "logo_dir", folder)
+        if folder:
+            with db.transaction(self.win.conn):
+                n = db.apply_logo_folder(self.win.conn, folder)
+            self.add_toast(Adw.Toast(title=f"{n} channel logos from folder", timeout=3))
+            self.win._after_edit()
 
     def _open_hidden(self):
         self.close()
@@ -1328,6 +1370,9 @@ class HiddenItemsDialog(Adw.PreferencesDialog):
 # Playlist Manager dialog
 # --------------------------------------------------------------------------- #
 
+EPG_OFFSET_CHOICES = tuple((m, "No offset" if m == 0 else f"{m / 60:+g} h") for m in range(-720, 721, 30))
+
+
 class PlaylistManager(Adw.PreferencesDialog):
     def __init__(self, win: XlabWindow):
         super().__init__(title="Playlist Manager")
@@ -1351,8 +1396,14 @@ class PlaylistManager(Adw.PreferencesDialog):
         self.url_row = Adw.EntryRow(title="Server URL")
         self.user_row = Adw.EntryRow(title="Username")
         self.pass_row = Adw.PasswordEntryRow(title="Password")
-        self.epg_row = Adw.EntryRow(title="EPG URL (optional)")
-        for r in (self.type_row, self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row):
+        self.epg_row = Adw.EntryRow(title="Extra EPG URLs (optional, separate with spaces)")
+        self.offset_row = Adw.ComboRow(title="Guide time offset",
+                                       subtitle="Shift this playlist's guide if shows start at the wrong time",
+                                       model=Gtk.StringList.new([c[1] for c in EPG_OFFSET_CHOICES]))
+        self._offsets = [c[0] for c in EPG_OFFSET_CHOICES]
+        self.offset_row.set_selected(self._offsets.index(0))
+        for r in (self.type_row, self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row,
+                  self.offset_row):
             add.add(r)
         self.add_btn = Gtk.Button(label="Add & Import", halign=Gtk.Align.END, margin_top=12)
         self.add_btn.add_css_class("suggested-action")
@@ -1413,6 +1464,8 @@ class PlaylistManager(Adw.PreferencesDialog):
         self.user_row.set_text(pl["username"] or "")
         self.pass_row.set_text(pl["password"] or "")
         self.epg_row.set_text(pl["epg_url"] or "")
+        off = pl["epg_offset_min"] or 0
+        self.offset_row.set_selected(self._offsets.index(off) if off in self._offsets else self._offsets.index(0))
         self.form_group.set_title(f'Edit “{pl["name"]}”')
         self.add_btn.set_label("Save & Re-import")
         self.cancel_btn.set_visible(True)
@@ -1423,6 +1476,7 @@ class PlaylistManager(Adw.PreferencesDialog):
         self._editing = None
         for r in (self.name_row, self.url_row, self.user_row, self.pass_row, self.epg_row):
             r.set_text("")
+        self.offset_row.set_selected(self._offsets.index(0))
         self.form_group.set_title("Add Playlist")
         self.add_btn.set_label("Add & Import")
         self.cancel_btn.set_visible(False)
@@ -1437,7 +1491,8 @@ class PlaylistManager(Adw.PreferencesDialog):
             self.add_toast(Adw.Toast(title="URL" + (", username and password" if xtream else "") + " required"))
             return
         args = (name or url, "xtream" if xtream else "m3u", url,
-                user if xtream else None, pw if xtream else None, epg)
+                user if xtream else None, pw if xtream else None, epg,
+                self._offsets[self.offset_row.get_selected()])
         if self._editing is not None:
             pid = self._editing
             db.update_playlist(self.win.conn, pid, *args)
