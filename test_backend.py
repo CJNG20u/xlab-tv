@@ -193,7 +193,7 @@ class BackendTest(unittest.TestCase):
         self.assertEqual((bbc.name, bbc.tvg_id, bbc.tvg_name, bbc.tvg_logo, bbc.group_title,
                           bbc.catchup_days, bbc.url),
                          ("BBC One HD", "bbc1.uk", "BBC One HD", "http://logo/bbc1.png",
-                          "UK, Entertainment", 7, "http://stream.example.com/live/1.ts"))
+                          "UK, Entertainment", 7, "http://stream.example.com/live/1.ts|User-Agent=Foo"))
         self.assertEqual(cnn.name, "CNN, International")  # comma in title survives
         self.assertEqual(cnn.group_title, "News")
         self.assertIsNone(cnn.tvg_name)
