@@ -22,6 +22,7 @@ PILLS = (("guide", "Guide", "x-office-calendar-symbolic"),
          ("audio", "Audio", "audio-speakers-symbolic"),
          ("subtitles", "Subtitles", "media-view-subtitles-symbolic"),
          ("favorite", "Favorite", "non-starred-symbolic"),
+         ("multiview", "Multiview", "view-grid-symbolic"),
          ("sleep", "Sleep", "preferences-system-time-symbolic"),
          ("settings", "Settings", "emblem-system-symbolic"))
 HISTORY_MAX = 10

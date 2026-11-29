@@ -52,6 +52,8 @@ from .remote_input import Action, RemoteInput  # noqa: E402
 from .views import CSS as VIEWS_CSS  # noqa: E402
 from .views.common import PIP_RECT, fmt_clock  # noqa: E402
 from .views.epg_grid import EpgGrid  # noqa: E402
+from .views.multiview import CSS as MULTIVIEW_CSS  # noqa: E402
+from .views.multiview import Multiview  # noqa: E402
 from .views.settings_panel import CSS as SETTINGS_CSS  # noqa: E402
 from .views.settings_panel import SettingsPanel  # noqa: E402
 from .views.vod_browser import MYLIST, PlaybackOSD, PlayRequest, VodBrowser  # noqa: E402
@@ -88,7 +90,7 @@ window.xlab dropdown:focus-within > button {
   transform: scale(1.03);
 }
 .splash { font-size: 22px; color: alpha(#E8ECF4, 0.5); }
-""" + OVERLAY_CSS + VIEWS_CSS + SETTINGS_CSS
+""" + OVERLAY_CSS + VIEWS_CSS + SETTINGS_CSS + MULTIVIEW_CSS
 
 PROGRESS_SAVE_S = 10
 SEEK_SHORT, SEEK_LONG, SEEK_BACK = 30, 600, -10
@@ -215,6 +217,74 @@ class XlabWindow(Adw.ApplicationWindow):
                     font_scale=self.setting("font_scale", 1.0),
                     transparency=self.setting("transparency", "normal"))
         self.banner.timeout = self.setting("banner_s", 5)
+
+    # -- multiview ------------------------------------------------------------ #
+
+    def _make_tile_player(self):
+        p = Player()
+        p.set_user_agent(parsers.USER_AGENT)
+        p.apply_settings(hwdec=self.setting("hwdec", "auto-copy-safe"),
+                         buffer_mb=self.setting("buffer_mb", 64),
+                         audio_delay_ms=self.setting("audio_delay_ms", 0), timeshift_min=0)
+        return p
+
+    def open_multiview(self, channel=None):
+        """Up to four live channels at once; starts with ``channel`` (or what's playing)."""
+        if self.multiview.is_open():
+            if channel is not None:
+                free = next((i for i, t in enumerate(self.multiview.tiles) if t.channel is None), None)
+                if free is None:
+                    self.toast("Multiview is full — remove a tile first", 3)
+                    return
+                key = channel["category_id"] if channel["category_id"] is not None else ALL
+                self.multiview.set_channel(free, channel, channels_for(self.conn, key))
+            return
+        if self.mode in ("vod", "catchup", "recording", "timeshift"):
+            self.stop_media(reopen=False)
+        for layer in (self.menu, self.guide, self.vod, self.drawer):
+            if layer.is_open():
+                layer.close()
+        self.banner.hide()
+        self.osd.hide()
+        ch = channel if channel is not None else self.current
+        rows = self.zap_list
+        if ch is not None and channel is not None:
+            key = ch["category_id"] if ch["category_id"] is not None else ALL
+            rows = channels_for(self.conn, key)
+        self.player.stop()
+        self.splash.set_visible(False)
+        self.mode = "multiview"
+        self.multiview.open(ch, rows)
+        self.toast("Multiview — OK on a tile to add a channel", 4)
+        self._check_focus_soon()
+
+    def close_multiview(self, channel=None):
+        self.multiview.close()
+        self.mode = None
+        ch = channel or self.current
+        if ch is not None:
+            key = ch["category_id"] if ch["category_id"] is not None else ALL
+            self.current = None   # force a real re-tune
+            self.tune(ch, None, key, channels_for(self.conn, key))
+        else:
+            self.splash.set_visible(True)
+        self._check_focus_soon()
+
+    def _mv_pick(self, slot: int):
+        self._mv_slot = slot
+        self.drawer.open()
+        self._check_focus_soon()
+
+    def _mv_tile_menu(self, slot: int, channel):
+        self._mv_slot = slot
+        items = [MenuItem("Choose channel", lambda: self._mv_pick(slot))]
+        if channel is not None:
+            items = [MenuItem("Full screen", lambda: self.close_multiview(channel)),
+                     MenuItem("Change channel", lambda: self._mv_pick(slot)),
+                     MenuItem("Remove from Multiview", lambda: self.multiview.remove(slot))]
+        items.append(MenuItem("Leave Multiview", lambda: self.close_multiview(self.multiview.focused_channel())))
+        self.remote.after_ok_release(lambda: self.menu.open(
+            channel["name"] if channel is not None else f"Tile {slot + 1}", "Multiview", items, [], None))
 
     # -- parental controls ---------------------------------------------------- #
 
@@ -470,6 +540,8 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def watch_channel(self, ch):
         """Jump to a channel from anywhere (reminders): leave movies / guide / menus."""
+        if self.multiview.is_open():
+            self.multiview.close()
         if self.mode in ("vod", "recording", "catchup", "timeshift"):
             self.stop_media(reopen=False)
         for layer in (self.menu, self.guide, self.vod, self.drawer):
@@ -556,7 +628,12 @@ class XlabWindow(Adw.ApplicationWindow):
         self.toast("Sleep timer: stopping in 1 minute — open Settings to cancel", 10)
         return GLib.SOURCE_REMOVE
 
+    def _sleep_fire_mv(self):
+        if self.multiview.is_open():
+            self.multiview.close()
+
     def _sleep_fire(self):
+        self._sleep_fire_mv()
         self._sleep_timer = 0
         self.sleep_until = 0
         self.sleep_minutes = 0
@@ -664,6 +741,14 @@ class XlabWindow(Adw.ApplicationWindow):
         self.splash.set_valign(Gtk.Align.CENTER)
         self.splash.set_can_target(False)
         overlay.add_overlay(self.splash)
+
+        self.multiview = Multiview(self.logos, make_player=self._make_tile_player, on_pick=self._mv_pick,
+                                   on_exit=self.close_multiview, on_tile_menu=self._mv_tile_menu,
+                                   get_volume=lambda: 0 if self.player._prop("mute")
+                                   else (self.player._prop("volume") or 100),
+                                   toast=lambda t: self.toast(t, 3))
+        self._mv_slot = 0
+        overlay.add_overlay(self.multiview)
 
         self.banner = InfoBanner(self.conn, self.logos, on_pill=self._on_pill,
                                  get_info=self.player.get_stream_info, on_history=self._tune_history)
@@ -818,6 +903,14 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _tune_from_drawer(self, channel, number, key, rows):
         self.drawer.close()
+        if self.multiview.is_open():
+            slot = self._mv_slot
+            put = lambda: self.multiview.set_channel(slot, channel, rows)  # noqa: E731
+            if not self.unlocked and db.has_pin(self.conn) and db.is_channel_locked(self.conn, channel):
+                self.require_pin(put, f'{channel["name"]} is locked')
+            else:
+                put()
+            return
         self.tune(channel, number, key, rows)
 
     def zap(self, step: int):
@@ -1110,6 +1203,9 @@ class XlabWindow(Adw.ApplicationWindow):
         elif key == "settings":
             self.banner.hide()
             self.open_settings()
+        elif key == "multiview":
+            self.banner.hide()
+            self.open_multiview()
 
     def _on_nav(self, name: str):
         if name == "settings":
@@ -1197,6 +1293,7 @@ class XlabWindow(Adw.ApplicationWindow):
         rec = db.recording_for(self.conn, channel["id"], int(time.time()))
         items.append(MenuItem("Stop Recording" if rec is not None and rec["status"] == "recording"
                               else "Record Now", lambda: self.record_now(channel)))
+        items.append(MenuItem("Watch in Multiview", lambda: self.open_multiview(channel)))
         items.append(MenuItem("Rename Channel", lambda: self._rename_channel(channel)))
         items.append(MenuItem("Add to Group…", lambda: self._group_picker(channel)))
         gkey = self.drawer.cat_key if self.drawer.is_open() else self.zap_key
@@ -1404,7 +1501,7 @@ class XlabWindow(Adw.ApplicationWindow):
             return dialog
         if self.settings_panel.is_open():
             return self.settings_panel
-        for layer in (self.menu, self.vod, self.guide, self.drawer):
+        for layer in (self.menu, self.vod, self.guide, self.drawer, self.multiview):
             if layer.is_open():
                 return layer
         if self.banner.pills_focused():
@@ -1570,10 +1667,16 @@ class XlabWindow(Adw.ApplicationWindow):
         if self.guide.is_open():
             return self.guide.handle(action, digit) or self._media_action(action, digit, digits=False) or True
         if self.drawer.is_open():
-            if action is Action.GUIDE:
+            if action is Action.GUIDE and not self.multiview.is_open():
                 self.open_guide()
                 return True
             return self.drawer.handle(action, digit) or self._media_action(action, digit) or True
+        if self.multiview.is_open():
+            if self.multiview.handle(action):
+                return True
+            handled = self._media_action(action, digit, digits=False)
+            self.multiview._sync()          # volume / mute go to the tile with the sound
+            return handled or True
         if self.mode in ("vod", "catchup", "recording", "timeshift"):
             return self._playback_action(action, digit)
         if self.banner.pills_focused() and self.banner.handle(action):
@@ -1702,6 +1805,7 @@ class XlabWindow(Adw.ApplicationWindow):
         return False
 
     def _on_close(self, *_):
+        self.multiview.close()
         if self.mode == "vod":
             self._save_progress(final=True)
         self.recorder.shutdown()

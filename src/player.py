@@ -327,6 +327,12 @@ class Player(Gtk.GLArea):
     def change_volume(self, delta: float) -> float:
         return self.set_volume((self.mpv.volume or 0) + delta)
 
+    def set_mute(self, on: bool) -> None:
+        try:
+            self.mpv.mute = bool(on)
+        except (mpv.ShutdownError, RuntimeError, AttributeError) as e:
+            log.debug("mute failed: %s", e)
+
     def toggle_mute(self) -> bool:
         self.mpv.cycle("mute")
         return bool(self.mpv.mute)
