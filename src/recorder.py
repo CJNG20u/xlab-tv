@@ -2,7 +2,7 @@
 
 Each recording is its own ``ffmpeg`` process, independent of what the player is
 showing — note that it opens a second connection to the provider, which some
-plans don't allow. Recordings only run while xlab-tv is open; :meth:`tick`
+plans don't allow. Recordings only run while xStreamLab is open; :meth:`tick`
 (called every few seconds from the main loop) starts scheduled ones, stops
 finished ones and notices processes that died.
 """
@@ -29,7 +29,7 @@ POST_PAD_S = 120      # … and keep going two minutes after the programme ends
 
 def default_dir() -> str:
     videos = Path.home() / "Videos"
-    return str((videos if videos.is_dir() else Path.home()) / "xlab-tv")
+    return str((videos if videos.is_dir() else Path.home()) / "xStreamLab")
 
 
 def _safe(text: str) -> str:

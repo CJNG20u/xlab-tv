@@ -1,6 +1,5 @@
 [project]
-name = "xlab-tv"
+name = "xstreamlab"
 version = "0.2.5"
-description = "Native Linux 10-foot TV IPTV player"
 requires-python = ">=3.10"
 dependencies = []

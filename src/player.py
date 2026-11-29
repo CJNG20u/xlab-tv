@@ -287,7 +287,7 @@ class Player(Gtk.GLArea):
         self.timeshift_min = minutes
         if minutes > 0:
             cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-            cache_dir = os.path.join(cache_home, "xlab-tv", "timeshift")
+            cache_dir = os.path.join(cache_home, "xstreamlab", "timeshift")
             os.makedirs(cache_dir, exist_ok=True)
             self.mpv["demuxer-cache-dir"] = cache_dir
             self.mpv["cache-on-disk"] = True

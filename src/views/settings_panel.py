@@ -28,7 +28,7 @@ BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (1
                   (400, "Very large (400 MB)"))
 DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
 REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
-LAYOUT_CHOICES = (("tivimate", "TiviMate"), ("classic", "Classic xlab-tv"))
+LAYOUT_CHOICES = (("tivimate", "TiviMate"), ("classic", "Classic"))
 TIMESHIFT_CHOICES = ((0, "Off"), (30, "30 minutes"), (60, "1 hour"), (120, "2 hours"))
 REMINDER_CHOICES = (("ask", "Ask me"), ("switch", "Switch channel automatically"))
 LOGO_CHOICES = (("missing", "Only when the playlist has none"), ("always", "Always (replace playlist logos)"),
@@ -50,7 +50,7 @@ SECTIONS = (
     ("backup", "Backup & restore", "Save or restore everything", "document-save-symbolic"),
 )
 ONOFF = ((0, "Off"), (1, "On"))
-PASSTHROUGH_CHOICES = (("off", "Off (decode in xlab-tv)"), ("basic", "Dolby Digital & DTS"),
+PASSTHROUGH_CHOICES = (("off", "Off (decode in xStreamLab)"), ("basic", "Dolby Digital & DTS"),
                        ("all", "All incl. Dolby TrueHD / DTS-HD"))
 CHANNEL_CHOICES = (("auto", "As the stream (up to 7.1)"), ("stereo", "Stereo (downmix)"))
 EXTERNAL_CHOICES = (("off", "None"), ("vlc", "VLC"), ("mpv", "mpv"), ("celluloid", "Celluloid"))
@@ -401,7 +401,7 @@ class SettingsPanel(Gtk.Revealer):
     def _build_parental(self, prefs):
         conn, win = self.win.conn, self.win
         has = db.has_pin(conn)
-        g = self._group(prefs, "PIN", "Once entered, the PIN unlocks everything until xlab-tv restarts "
+        g = self._group(prefs, "PIN", "Once entered, the PIN unlocks everything until xStreamLab restarts "
                         "or you choose Lock again." if has else "Set a PIN to use any lock.")
         self._button(g, "Change PIN" if has else "Set PIN", None,
                      lambda: win.set_new_pin(then=lambda: self._reopen("parental")))

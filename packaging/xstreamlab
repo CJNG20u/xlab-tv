@@ -1,0 +1,5 @@
+#!/bin/sh
+# Launcher for xStreamLab (installed by the xstreamlab RPM).
+# The app is the package "src" under /usr/share/xstreamlab; python-mpv is vendored alongside it.
+export PYTHONPATH="/usr/share/xstreamlab:/usr/share/xstreamlab/vendor${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m src.main "$@"

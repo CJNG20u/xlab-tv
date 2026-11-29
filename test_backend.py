@@ -119,9 +119,9 @@ class BackendTest(unittest.TestCase):
         old = os.environ.get("XDG_DATA_HOME")
         os.environ["XDG_DATA_HOME"] = self.tmp.name
         try:
-            self.assertEqual(db.default_db_path(), Path(self.tmp.name) / "xlab-tv" / "xlabtv.db")
+            self.assertEqual(db.default_db_path(), Path(self.tmp.name) / "xstreamlab" / "xstreamlab.db")
             conn = db.connect()
-            self.assertTrue((Path(self.tmp.name) / "xlab-tv" / "xlabtv.db").exists())
+            self.assertTrue((Path(self.tmp.name) / "xstreamlab" / "xstreamlab.db").exists())
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             conn.close()
         finally:
@@ -131,7 +131,24 @@ class BackendTest(unittest.TestCase):
                 os.environ["XDG_DATA_HOME"] = old
         if old is None:
             self.assertEqual(db.default_db_path(),
-                             Path.home() / ".local" / "share" / "xlab-tv" / "xlabtv.db")
+                             Path.home() / ".local" / "share" / "xstreamlab" / "xstreamlab.db")
+
+    def test_legacy_data_moves_to_xstreamlab(self):
+        old_env = os.environ.get("XDG_DATA_HOME")
+        os.environ["XDG_DATA_HOME"] = self.tmp.name
+        try:
+            legacy = db.connect(Path(self.tmp.name) / "xlab-tv" / "xlabtv.db")
+            db.add_playlist(legacy, "Mine", "m3u", "http://x/list.m3u")
+            legacy.close()
+            conn = db.connect()
+            self.assertEqual([p["name"] for p in db.list_playlists(conn)], ["Mine"])
+            self.assertFalse((Path(self.tmp.name) / "xlab-tv" / "xlabtv.db").exists())
+            conn.close()
+        finally:
+            if old_env is None:
+                os.environ.pop("XDG_DATA_HOME")
+            else:
+                os.environ["XDG_DATA_HOME"] = old_env
 
     def test_schema(self):
         names = {r[0] for r in self.conn.execute(

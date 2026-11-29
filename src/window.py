@@ -128,7 +128,7 @@ def _key_parse(s: str | None):
 
 class XlabWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, conn, enable_cec: bool = True):
-        super().__init__(application=app, title="xlab-tv")
+        super().__init__(application=app, title="xStreamLab")
         self.add_css_class("xlab")
         self.set_default_size(1280, 720)
         self.conn = conn
@@ -225,6 +225,22 @@ class XlabWindow(Adw.ApplicationWindow):
                     font_scale=self.setting("font_scale", 1.0),
                     transparency=self.setting("transparency", "normal"))
         self.banner.timeout = self.setting("banner_s", 5)
+
+    # -- exit ------------------------------------------------------------------ #
+
+    EXIT_WINDOW_S = 2.5
+
+    def _back_to_exit(self):
+        """Android-style exit: BACK once shows a hint, BACK again within 2.5 s quits."""
+        now = time.monotonic()
+        if now - getattr(self, "_back_at", 0) <= self.EXIT_WINDOW_S:
+            self._back_at = 0
+            log.info("exit by double BACK")
+            self.player.stop()
+            self.close()          # close-request → _on_close (saves, stops recordings, restores display)
+            return
+        self._back_at = now
+        self.toast("Press BACK again to exit", 2)
 
     # -- remapped buttons / external player ----------------------------------- #
 
@@ -422,7 +438,7 @@ class XlabWindow(Adw.ApplicationWindow):
         def check(pin):
             if db.check_pin(self.conn, pin):
                 self.unlocked = True
-                self.toast("Unlocked until xlab-tv restarts", 2)
+                self.toast("Unlocked until xStreamLab restarts", 2)
                 GLib.idle_add(lambda: on_ok() and False)
             else:
                 self.toast("Wrong PIN", 2)
@@ -557,10 +573,10 @@ class XlabWindow(Adw.ApplicationWindow):
     # -- backup / restore ----------------------------------------------------- #
 
     def backup_dir(self) -> str:
-        return os.path.expanduser(self.setting("backup_dir", "") or os.path.join(os.path.expanduser("~"), "xlab-tv-backups"))
+        return os.path.expanduser(self.setting("backup_dir", "") or os.path.join(os.path.expanduser("~"), "xstreamlab-backups"))
 
     def backup_now(self) -> str | None:
-        name = time.strftime("xlab-tv-backup-%Y-%m-%d-%H%M") + db.BACKUP_SUFFIX
+        name = time.strftime("xstreamlab-backup-%Y-%m-%d-%H%M") + db.BACKUP_SUFFIX
         try:
             path = db.backup_to(self.conn, os.path.join(self.backup_dir(), name))
         except (OSError, Exception) as e:  # disk full, share gone, permissions…
@@ -573,7 +589,7 @@ class XlabWindow(Adw.ApplicationWindow):
     def list_backups(self) -> list[str]:
         folder = self.backup_dir()
         try:
-            files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(db.BACKUP_SUFFIX)]
+            files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(db.BACKUP_SUFFIXES)]
         except OSError:
             return []
         return sorted(files, key=os.path.getmtime, reverse=True)
@@ -586,7 +602,7 @@ class XlabWindow(Adw.ApplicationWindow):
         dlg = Adw.AlertDialog(
             heading="Restore this backup?",
             body=f"{os.path.basename(path)}\n\nPlaylists, favorites, groups, profiles and settings are "
-                 "replaced and xlab-tv restarts. The guide downloads again afterwards. Your current data is "
+                 "replaced and xStreamLab restarts. The guide downloads again afterwards. Your current data is "
                  "kept as a .before-restore file.")
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("restore", "Restore & restart")
@@ -604,7 +620,7 @@ class XlabWindow(Adw.ApplicationWindow):
             except OSError as e:
                 self.toast(f"Restore failed: {e.strerror}", 4)
                 return
-            self.toast("Restoring… restarting xlab-tv", 3)
+            self.toast("Restoring… restarting xStreamLab", 3)
             GLib.timeout_add(600, lambda: self._restart() and False)
         dlg.connect("response", on_resp)
         dlg.connect("closed", lambda *_: self._check_focus_soon())
@@ -684,7 +700,7 @@ class XlabWindow(Adw.ApplicationWindow):
             self.toast(("Recording stopped: " if existing["status"] == "recording" else "Recording cancelled: ")
                        + existing["title"], 3)
         elif not Recorder.available():
-            self.toast("Recording needs ffmpeg — run xlab-tv-setup-codecs", 5)
+            self.toast("Recording needs ffmpeg — run xstreamlab-setup-codecs", 5)
             return
         else:
             db.add_recording(self.conn, ch, title, start, end)
@@ -765,7 +781,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
     # -- Codecs ------------------------------------------------------------- #
 
-    SETUP_CODECS = "/usr/bin/xlab-tv-setup-codecs"
+    SETUP_CODECS = "/usr/bin/xstreamlab-setup-codecs"
 
     @staticmethod
     def _has_restricted_codecs() -> bool:
@@ -825,7 +841,7 @@ class XlabWindow(Adw.ApplicationWindow):
                 self.toast(f"Codec install failed: {last[0]}", 6)
                 return
             dlg = Adw.AlertDialog(heading="Codecs installed",
-                                  body="Restart xlab-tv to use them.")
+                                  body="Restart xStreamLab to use them.")
             dlg.add_response("later", "Later")
             dlg.add_response("restart", "Restart now")
             dlg.set_response_appearance("restart", Adw.ResponseAppearance.SUGGESTED)
@@ -837,7 +853,7 @@ class XlabWindow(Adw.ApplicationWindow):
         proc.communicate_utf8_async(None, None, finished)
 
     def _restart(self):
-        launcher = shutil.which("xlab-tv")
+        launcher = shutil.which("xstreamlab") or shutil.which("xlab-tv")
         if launcher:
             self._on_close()
             os.execv(launcher, [launcher])
@@ -1916,6 +1932,8 @@ class XlabWindow(Adw.ApplicationWindow):
             case Action.BACK:
                 if self.banner.is_visible():
                     self.banner.hide()
+                else:
+                    self._back_to_exit()
             case _:
                 return self._media_action(action, digit)
         return True

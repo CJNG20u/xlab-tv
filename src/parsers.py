@@ -1,4 +1,4 @@
-"""Playlist and guide parsers for xlab-tv: Xtream Codes API, M3U, and streaming XMLTV."""
+"""Playlist and guide parsers for xStreamLab: Xtream Codes API, M3U, and streaming XMLTV."""
 
 from __future__ import annotations
 

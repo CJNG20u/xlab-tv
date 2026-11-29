@@ -1,7 +1,8 @@
-"""SQLite data layer for xlab-tv.
+"""SQLite data layer for xStreamLab.
 
-The database lives at ``$XDG_DATA_HOME/xlab-tv/xlabtv.db`` (by default
-``~/.local/share/xlab-tv/xlabtv.db``). It runs in WAL mode so the UI can read
+The database lives at ``$XDG_DATA_HOME/xstreamlab/xstreamlab.db`` (by default
+``~/.local/share/xstreamlab/xstreamlab.db``; data from the old xlab-tv location is
+moved there on first start). It runs in WAL mode so the UI can read
 while a background refresh writes, and keeps FTS5 indexes over channel names
 and EPG programme titles/descriptions for instant search.
 """
@@ -196,12 +197,28 @@ END;
 
 def default_db_path() -> Path:
     data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(Path.home(), ".local", "share")
-    return Path(data_home) / "xlab-tv" / "xlabtv.db"
+    return Path(data_home) / "xstreamlab" / "xstreamlab.db"
+
+
+def _migrate_legacy_data(new_path: Path) -> None:
+    """Move the pre-rebrand ``xlab-tv/xlabtv.db`` (and its WAL files) to the new place once."""
+    if new_path.exists():
+        return
+    old = new_path.parent.parent / "xlab-tv" / "xlabtv.db"
+    if not old.exists():
+        return
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", ".before-restore", ".restore"):
+        src = Path(str(old) + suffix)
+        if src.exists():
+            src.replace(str(new_path) + suffix)
 
 
 def connect(path: str | os.PathLike | None = None) -> sqlite3.Connection:
     """Open (and create/migrate) the database. ``path=None`` uses the default location."""
     db_path = Path(path) if path is not None else default_db_path()
+    if path is None:
+        _migrate_legacy_data(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     _apply_staged_restore(db_path)
     # isolation_level=None: we manage transactions explicitly with BEGIN/COMMIT.
@@ -754,7 +771,7 @@ def recordings_to_start(conn, now: int, pre_s: int = 60) -> list[sqlite3.Row]:
 
 
 def expire_missed_recordings(conn, now: int) -> None:
-    conn.execute("UPDATE recordings SET status='failed', error='Missed (xlab-tv was not running)' "
+    conn.execute("UPDATE recordings SET status='failed', error='Missed (xStreamLab was not running)' "
                  "WHERE status='scheduled' AND end_ts<=?", (now,))
 
 
@@ -908,7 +925,8 @@ def switch_profile(conn, profile_id: int) -> None:
 
 # -- backup / restore ------------------------------------------------------------ #
 
-BACKUP_SUFFIX = ".xlabtv"
+BACKUP_SUFFIX = ".xstreamlab"
+BACKUP_SUFFIXES = (BACKUP_SUFFIX, ".xlabtv")   # also restore pre-rebrand backups
 
 
 def backup_to(conn, path: str | os.PathLike) -> Path:
@@ -932,7 +950,7 @@ def backup_to(conn, path: str | os.PathLike) -> Path:
 
 
 def validate_backup(path: str | os.PathLike) -> str | None:
-    """``None`` if ``path`` is a usable xlab-tv backup, otherwise why not."""
+    """``None`` if ``path`` is a usable xStreamLab backup, otherwise why not."""
     try:
         con = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
         try:
@@ -941,16 +959,16 @@ def validate_backup(path: str | os.PathLike) -> str | None:
         finally:
             con.close()
     except sqlite3.DatabaseError as e:
-        return f"Not an xlab-tv backup ({e})"
+        return f"Not an xStreamLab backup ({e})"
     if not {"playlists", "channels", "settings"} <= tables:
-        return "Not an xlab-tv backup"
+        return "Not an xStreamLab backup"
     if version > SCHEMA_VERSION:
-        return "Made by a newer xlab-tv — update first"
+        return "Made by a newer xStreamLab — update first"
     return None
 
 
 def stage_restore(path: str | os.PathLike, db_path: str | os.PathLike | None = None) -> None:
-    """Copy a backup next to the database; it replaces it the next time xlab-tv starts."""
+    """Copy a backup next to the database; it replaces it the next time xStreamLab starts."""
     import shutil
     target = Path(db_path) if db_path is not None else default_db_path()
     shutil.copyfile(path, str(target) + ".restore")

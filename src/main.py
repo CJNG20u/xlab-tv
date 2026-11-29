@@ -20,7 +20,7 @@ from gi.repository import Adw, Gio  # noqa: E402
 
 from . import db  # noqa: E402
 
-APP_ID = "dev.xlab.TV"
+APP_ID = "io.github.cjng20u.xstreamlab"
 
 
 class XlabApp(Adw.Application):
@@ -55,10 +55,10 @@ class XlabApp(Adw.Application):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="xlab-tv", description="10-foot IPTV player")
+    ap = argparse.ArgumentParser(prog="xstreamlab")
     ap.add_argument("--windowed", action="store_true", help="start in a window instead of fullscreen")
     ap.add_argument("--no-cec", action="store_true", help="don't start the HDMI-CEC listener")
-    ap.add_argument("--db", help="database path (default: $XDG_DATA_HOME/xlab-tv/xlabtv.db)")
+    ap.add_argument("--db", help="database path (default: $XDG_DATA_HOME/xstreamlab/xstreamlab.db)")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     args = ap.parse_args(argv)
 

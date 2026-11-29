@@ -1,13 +1,16 @@
-%global appid io.github.cjng20u.xlabtv
+%global appid io.github.cjng20u.xstreamlab
 %global pympv_ver 1.0.8
 
-Name:           xlab-tv
-Version:        0.2.5
+Name:           xstreamlab
+Version:        0.3.0
 Release:        1%{?dist}
-Summary:        Native Linux 10-foot TV IPTV player
+Summary:        xStreamLab
 License:        Proprietary
 URL:            https://github.com/CJNG20u
 BuildArch:      noarch
+# Renamed from xlab-tv: installing this replaces it (data moves on first start).
+Obsoletes:      xlab-tv < 0.3.0
+Provides:       xlab-tv = %{version}-%{release}
 Source0:        %{name}-%{version}.tar.gz
 # python-mpv is not shipped as a matching Fedora package everywhere, so its
 # pure-Python wheel is bundled and installed into a private vendor dir.
@@ -31,9 +34,8 @@ Requires:       polkit
 Recommends:     /usr/bin/ffmpeg
 
 %description
-xlab-tv is a GTK4/libadwaita IPTV player designed for the living room:
-fullscreen 10-foot UI, EPG grid, VOD browser, HDMI-CEC remote support,
-and libmpv playback embedded in the window.
+xStreamLab is a GTK4/libadwaita IPTV player for the living room: TV Guide,
+movies and series, recordings, Multiview and HDMI-CEC remote support.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -50,8 +52,13 @@ python3 -m pip install --no-deps --no-index --no-compile --disable-pip-version-c
     --target %{buildroot}%{_datadir}/%{name}/vendor %{SOURCE1}
 rm -rf %{buildroot}%{_datadir}/%{name}/vendor/bin
 
-install -Dm0755 packaging/xlab-tv %{buildroot}%{_bindir}/xlab-tv
-install -Dm0755 packaging/xlab-tv-setup-codecs %{buildroot}%{_bindir}/xlab-tv-setup-codecs
+install -Dm0755 packaging/xstreamlab %{buildroot}%{_bindir}/xstreamlab
+install -Dm0755 packaging/xstreamlab-setup-codecs %{buildroot}%{_bindir}/xstreamlab-setup-codecs
+# Old command names keep working.
+ln -s xstreamlab %{buildroot}%{_bindir}/xlab-tv
+ln -s xstreamlab-setup-codecs %{buildroot}%{_bindir}/xlab-tv-setup-codecs
+install -d %{buildroot}%{_datadir}/%{name}/logos
+install -m0644 packaging/logos/*.svg %{buildroot}%{_datadir}/%{name}/logos/
 install -Dm0644 packaging/%{appid}.desktop %{buildroot}%{_datadir}/applications/%{appid}.desktop
 install -Dm0644 packaging/%{appid}.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
@@ -71,6 +78,8 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 
 %files
+%{_bindir}/xstreamlab
+%{_bindir}/xstreamlab-setup-codecs
 %{_bindir}/xlab-tv
 %{_bindir}/xlab-tv-setup-codecs
 %{_datadir}/%{name}/
@@ -78,6 +87,10 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.3.0-1
+- Renamed to xStreamLab (new icon); BACK twice to exit; Stalker movies, series and
+  catch-up; richer movie pages with backdrop, rating, cast and trailer
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.2.5-1
 - Button remapping, auto frame rate, audio passthrough, external player
 

@@ -3,7 +3,7 @@
 Wayland apps can't change the display mode themselves, so this uses the
 desktop's own tool — ``kscreen-doctor`` on KDE Plasma (incl. Plasma Bigscreen),
 ``xrandr`` on X11. The resolution is kept; only the refresh rate changes, and
-the original mode is restored when playback stops or xlab-tv exits.
+the original mode is restored when playback stops or xStreamLab exits.
 """
 
 from __future__ import annotations

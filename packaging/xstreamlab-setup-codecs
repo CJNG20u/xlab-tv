@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs the video codecs Fedora leaves out (H.264/HEVC) plus GPU decode drivers,
-# from RPM Fusion. Installed by the xlab-tv RPM; xlab-tv offers to run it via pkexec
+# from RPM Fusion. Installed by the xstreamlab RPM; xStreamLab offers to run it via pkexec
 # when a stream can't be decoded. Safe to run again.
 set -euo pipefail
 
@@ -30,4 +30,4 @@ elif grep -qi "AuthenticAMD" /proc/cpuinfo; then
     dnf swap -y mesa-va-drivers mesa-va-drivers-freeworld --allowerasing || true
 fi
 
-echo "==> Done. Restart xlab-tv."
+echo "==> Done. Restart xStreamLab."

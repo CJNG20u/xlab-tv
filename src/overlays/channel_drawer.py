@@ -381,7 +381,7 @@ class ChannelDrawer(Gtk.Revealer):
         # Nav rail (revealed by ◀ from the categories column)
         rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         rail.add_css_class("nav-rail")
-        rail.append(label("xlab-tv", "nav-brand", ellipsize=False))
+        rail.append(label("xStreamLab", "nav-brand", ellipsize=False))
         self.rail_buttons = []
         for key, text, icon in NAV_ITEMS:
             box = Gtk.Box(spacing=14)

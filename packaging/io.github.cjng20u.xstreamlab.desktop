@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=xStreamLab
+Exec=xstreamlab
+Icon=io.github.cjng20u.xstreamlab
+Terminal=false
+Categories=AudioVideo;Video;TV;Player;
+Keywords=IPTV;TV;EPG;M3U;Xtream;Stalker;xlab;
+StartupNotify=true
+StartupWMClass=io.github.cjng20u.xstreamlab

@@ -96,7 +96,7 @@ class LogoCache:
     def __init__(self, subdir: str = "logos", max_h: int = LOGO_MAX_H):
         cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.join(Path.home(), ".cache")
         self.max_h = max_h
-        self.dir = Path(cache_home) / "xlab-tv" / subdir
+        self.dir = Path(cache_home) / "xstreamlab" / subdir
         self.dir.mkdir(parents=True, exist_ok=True)
         self._mem: dict[str, Gdk.Texture | None] = {}
         self._waiting: dict[str, list[Callable[[Gdk.Texture | None], None]]] = {}

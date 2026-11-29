@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs inside fedora:latest with the project mounted at /src.
 set -euo pipefail
-NAME=xlab-tv
+NAME=xstreamlab
 VER=$(sed -n 's/^Version:[[:space:]]*//p' /src/$NAME.spec)
 PYMPV=$(sed -n 's/^%global pympv_ver[[:space:]]*//p' /src/$NAME.spec)
 
