@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xlab-tv
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Native Linux 10-foot TV IPTV player
 License:        Proprietary
@@ -74,6 +74,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.2-1
+- Fix black video with sound: use GTK GL renderer and copy-back hwdec
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.1.1-1
 - Fix HTTP 884 when importing M3U playlists; fall back to Xtream login
 - Edit playlists in the Playlist Manager

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import logging
+import os
 
 import gi
 
@@ -76,7 +77,10 @@ class Player(Gtk.GLArea):
 
         self.mpv = mpv.MPV(
             vo="libmpv",
-            hwdec="auto-safe",
+            # "copy" hwdec decodes on the GPU but hands mpv normal frames, so it doesn't
+            # depend on zero-copy GL interop (VAAPI/dmabuf into GTK's context), which
+            # can give black video with working audio. XLAB_HWDEC overrides (e.g. "no").
+            hwdec=os.environ.get("XLAB_HWDEC", "auto-copy-safe"),
             keep_open="yes",
             user_agent="Lavf/60.16.100",
             # IPTV-friendly defaults
@@ -99,7 +103,7 @@ class Player(Gtk.GLArea):
         # keep_open=yes parks on the last frame instead of ending the file, so the end of
         # a movie shows up as eof-reached rather than an end-file(EOF) event.
         self.mpv.observe_property("eof-reached", self._on_eof_reached)
-        self.mpv.event_callback("file-loaded")(lambda _e: GLib.idle_add(self._emit, "playback-started"))
+        self.mpv.event_callback("file-loaded")(self._on_file_loaded)
         self.mpv.event_callback("end-file")(self._on_end_file)
 
         self.connect("realize", self._on_realize)
@@ -156,6 +160,17 @@ class Player(Gtk.GLArea):
             GLib.idle_add(self._emit, "playback-error", msg)
         elif reason == mpv.MpvEventEndFile.EOF:
             GLib.idle_add(self._emit, "eof")
+
+    def _on_file_loaded(self, _event):
+        GLib.idle_add(self._emit, "playback-started")
+        GLib.timeout_add(1500, self._log_video_state)
+
+    def _log_video_state(self):
+        vp = self._prop("video-params") or {}
+        log.info("video: %sx%s codec=%s hwdec=%s renderer=%s widget=%sx%s",
+                 vp.get("w"), vp.get("h"), self._prop("video-codec"), self._prop("hwdec-current"),
+                 os.environ.get("GSK_RENDERER", "default"), self.get_width(), self.get_height())
+        return GLib.SOURCE_REMOVE
 
     def _on_eof_reached(self, _name, value):
         if value:

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+
+# The video is a Gtk.GLArea fed by libmpv. GTK's Vulkan renderer (the default on
+# Wayland since GTK 4.16) can composite that area as black; the GL renderer shares
+# the GL context directly. Must be set before GTK initialises the display.
+os.environ.setdefault("GSK_RENDERER", "ngl")
 
 import gi
 
