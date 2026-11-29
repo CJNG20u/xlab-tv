@@ -503,6 +503,18 @@ class ChannelDrawer(Gtk.Revealer):
     def is_open(self) -> bool:
         return self._open
 
+    def open_category(self, key):
+        """Open showing one category (e.g. ``FAVORITES``) instead of the playing one."""
+        self.open()
+        if self._find_cat(key) is None:
+            return
+        self.cat_key = key
+        self._select_cat(key)
+        self._load_channels(key)
+        self._chan_pos = 0
+        self.zone = "chans" if self.chan_store.get_n_items() else "cats"
+        self.restore_focus()
+
     def open(self, zone: str = "chans"):
         if self._open:
             self.poke()

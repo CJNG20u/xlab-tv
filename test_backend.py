@@ -927,3 +927,63 @@ class StalkerTest(unittest.TestCase):
         conn.execute("DELETE FROM playlists WHERE name='M'")
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0], 0)   # FK still works
         conn.close()
+
+
+class FrameRateTest(unittest.TestCase):
+    def test_pick_rate(self):
+        from src.display import pick_rate
+        rates = [60.0, 59.94, 50.0, 30.0, 25.0, 24.0, 23.976]
+        self.assertEqual(pick_rate(23.976, rates), 23.976)
+        self.assertEqual(pick_rate(24, rates), 24.0)
+        self.assertEqual(pick_rate(25, [60.0, 50.0]), 50.0)          # 2x when 25 Hz is missing
+        self.assertEqual(pick_rate(29.97, [60.0, 59.94, 50.0]), 59.94)
+        self.assertEqual(pick_rate(50, rates), 50.0)
+        self.assertIsNone(pick_rate(25, [60.0, 59.94]))
+        self.assertIsNone(pick_rate(0, rates))
+
+    def _fake_run(self, outputs, calls):
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return type("R", (), {"stdout": outputs.get(cmd[1], ""), "returncode": 0})()
+        return run
+
+    def test_kscreen_switch_and_restore(self):
+        from src import display
+        data = {"outputs": [{"name": "HDMI-A-1", "enabled": True, "connected": True, "priority": 1,
+                             "currentModeId": "1", "modes": [
+                                 {"id": "1", "size": {"width": 3840, "height": 2160}, "refreshRate": 60.0},
+                                 {"id": "2", "size": {"width": 3840, "height": 2160}, "refreshRate": 50.0},
+                                 {"id": "3", "size": {"width": 1920, "height": 1080}, "refreshRate": 50.0},
+                                 {"id": "4", "size": {"width": 3840, "height": 2160}, "refreshRate": 23.976}]}]}
+        calls = []
+        orig = display.subprocess.run
+        display.subprocess.run = self._fake_run({"-j": "junk before " + json.dumps(data)}, calls)
+        try:
+            k = display._KScreen()
+            self.assertEqual(k.switch(25.0), "50 Hz")
+            self.assertEqual(calls[-1], ["kscreen-doctor", "output.HDMI-A-1.mode.2"])   # same 4K size
+            k.switch(23.976)
+            self.assertEqual(calls[-1], ["kscreen-doctor", "output.HDMI-A-1.mode.4"])
+            k.restore()
+            self.assertEqual(calls[-1], ["kscreen-doctor", "output.HDMI-A-1.mode.1"])   # original
+        finally:
+            display.subprocess.run = orig
+
+    def test_xrandr_switch(self):
+        from src import display
+        out = ("Screen 0: minimum 8 x 8, current 1920 x 1080\n"
+               "HDMI-1 connected primary 1920x1080+0+0 (normal) 600mm x 340mm\n"
+               "   1920x1080     60.00*+  50.00    59.94    24.00    23.98\n"
+               "   1280x720      60.00    50.00\n"
+               "DP-1 disconnected (normal left inverted right x axis y axis)\n")
+        calls = []
+        orig = display.subprocess.run
+        display.subprocess.run = self._fake_run({"--current": out}, calls)
+        try:
+            x = display._XRandr()
+            self.assertEqual(x.switch(23.976), "24 Hz")
+            self.assertEqual(calls[-1], ["xrandr", "--output", "HDMI-1", "--mode", "1920x1080", "--rate", "23.980"])
+            x.restore()
+            self.assertEqual(calls[-1][-1], "60.00")
+        finally:
+            display.subprocess.run = orig

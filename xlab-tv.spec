@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xlab-tv
-Version:        0.2.4
+Version:        0.2.5
 Release:        1%{?dist}
 Summary:        Native Linux 10-foot TV IPTV player
 License:        Proprietary
@@ -78,6 +78,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.2.5-1
+- Button remapping, auto frame rate, audio passthrough, external player
+
 * Sat Nov 28 2026 xlab <186763274+CJNG20u@users.noreply.github.com> - 0.2.4-1
 - Stalker / Ministra portal playlists (portal URL + MAC)
 

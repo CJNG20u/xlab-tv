@@ -50,6 +50,18 @@ SECTIONS = (
     ("backup", "Backup & restore", "Save or restore everything", "document-save-symbolic"),
 )
 ONOFF = ((0, "Off"), (1, "On"))
+PASSTHROUGH_CHOICES = (("off", "Off (decode in xlab-tv)"), ("basic", "Dolby Digital & DTS"),
+                       ("all", "All incl. Dolby TrueHD / DTS-HD"))
+CHANNEL_CHOICES = (("auto", "As the stream (up to 7.1)"), ("stereo", "Stereo (downmix)"))
+EXTERNAL_CHOICES = (("off", "None"), ("vlc", "VLC"), ("mpv", "mpv"), ("celluloid", "Celluloid"))
+REMAP_BUTTONS = (("DPAD_LEFT", "◀ Left"), ("DPAD_RIGHT", "▶ Right"), ("DPAD_UP", "▲ Up"),
+                 ("DPAD_DOWN", "▼ Down"), ("OK_SHORT", "OK"), ("OK_LONG", "Hold OK"))
+REMAP_ACTIONS = (("default", "Default (from the layout)"), ("channels", "Channel list"), ("guide", "TV Guide"),
+                 ("next", "Next channel"), ("prev", "Previous channel"), ("recall", "Last channel"),
+                 ("banner", "Info banner"), ("actions", "Quick actions"), ("favorites", "Favorites"),
+                 ("search", "Search"), ("multiview", "Multiview"), ("menu", "Channel options"),
+                 ("record", "Record"), ("audio", "Audio track"), ("subtitles", "Subtitles"),
+                 ("external", "Open in external player"), ("settings", "Settings"), ("nothing", "Nothing"))
 
 CSS = """
 .settings-panel { background-color: rgba(11, 14, 20, 0.95); border-left: 1px solid alpha(#E8ECF4, 0.08); }
@@ -264,6 +276,24 @@ class SettingsPanel(Gtk.Revealer):
         self._combo(g2, "Timeshift", "Play/Pause on live TV pauses and lets you rewind (next channel)",
                     TIMESHIFT_CHOICES, self._setting("timeshift_min", 0),
                     lambda v: self._save_player("timeshift_min", v))
+        g3 = self._group(prefs, "Audio", "Passthrough sends surround sound untouched to an AV receiver or "
+                         "soundbar — the TV / sound system must support the format")
+        self._combo(g3, "Audio passthrough", None, PASSTHROUGH_CHOICES, self._setting("passthrough", "off"),
+                    lambda v: self._save_player("passthrough", v))
+        self._combo(g3, "Audio channels", None, CHANNEL_CHOICES, self._setting("audio_channels", "auto"),
+                    lambda v: self._save_player("audio_channels", v))
+        afr_ok = self.win.afr.available()
+        g4 = self._group(prefs, "Display",
+                         "Switches the TV to 24 / 25 / 50 / 60 Hz to match the video, so motion is smooth. "
+                         "The resolution stays the same." if afr_ok else
+                         "Auto frame rate needs KDE Plasma (kscreen-doctor) or X11 (xrandr).")
+        row = self._combo(g4, "Auto frame rate (AFR)", None, ONOFF, self._setting("afr", 0), self._set_afr)
+        row.set_sensitive(afr_ok)
+        g5 = self._group(prefs, "External player")
+        self._combo(g5, "External player", "Adds “Open in …” to the channel options", EXTERNAL_CHOICES,
+                    self._setting("external_player", "off"), lambda v: self._save("external_player", v))
+        self._combo(g5, "Play Movies & Series in it", None, ONOFF, self._setting("external_vod", 0),
+                    lambda v: self._save("external_vod", v))
 
     def _build_remote(self, prefs):
         g = self._group(prefs, None,
@@ -271,6 +301,23 @@ class SettingsPanel(Gtk.Revealer):
                         "actions · ▲ / CH± change channel.\nClassic: OK / ◀ channel list · ▲▼ change channel.")
         self._combo(g, "Button layout", None, LAYOUT_CHOICES, self._setting("remote_layout", "tivimate"),
                     lambda v: self._save("remote_layout", v))
+        g2 = self._group(prefs, "Buttons on live TV", "Give a button another job while watching. Menus, "
+                         "the TV Guide and Movies keep the normal buttons.")
+        for key, name in REMAP_BUTTONS:
+            self._combo(g2, name, None, REMAP_ACTIONS, self._setting(f"remap_{key}", "default"),
+                        lambda v, key=key: self._save(f"remap_{key}", v))
+        self._button(g2, "Reset buttons", None, self._reset_remap)
+
+    def _reset_remap(self):
+        for key, _n in REMAP_BUTTONS:
+            self._save(f"remap_{key}", "default")
+        self._toast("Buttons reset")
+        self._reopen("remote")
+
+    def _set_afr(self, v):
+        self._save("afr", v)
+        if not v:
+            self.win.afr.restore()
 
     def _build_recording(self, prefs):
         g = self._group(prefs)

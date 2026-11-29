@@ -256,7 +256,8 @@ class Player(Gtk.GLArea):
             log.warning("could not set user agent: %s", e)
 
     def apply_settings(self, hwdec: str | None = None, buffer_mb: int | None = None,
-                       audio_delay_ms: int | None = None, timeshift_min: int | None = None) -> None:
+                       audio_delay_ms: int | None = None, timeshift_min: int | None = None,
+                       passthrough: str | None = None, audio_channels: str | None = None) -> None:
         """Change decoder / buffer / A-V sync on the fly (takes effect on the next stream
         for the buffer, immediately for the others)."""
         try:
@@ -269,6 +270,12 @@ class Player(Gtk.GLArea):
                 self.mpv["audio-delay"] = audio_delay_ms / 1000.0
             if timeshift_min is not None:
                 self._set_timeshift(int(timeshift_min))
+            if passthrough is not None:
+                # Bitstream to an AV receiver / soundbar over HDMI or S/PDIF instead of decoding.
+                self.mpv["audio-spdif"] = {"off": "", "basic": "ac3,eac3,dts",
+                                           "all": "ac3,eac3,dts,dts-hd,truehd"}.get(passthrough, "")
+            if audio_channels is not None:
+                self.mpv["audio-channels"] = "stereo" if audio_channels == "stereo" else "auto-safe"
         except (mpv.ShutdownError, RuntimeError, AttributeError, TypeError) as e:
             log.warning("could not apply player settings: %s", e)
 
@@ -353,6 +360,9 @@ class Player(Gtk.GLArea):
                 parts = [t.get("lang"), t.get("title"), t.get("codec")]
                 return " · ".join(str(p) for p in parts if p) or f"Track {tid}"
         return f"Track {tid}"
+
+    def video_fps(self) -> float | None:
+        return self._prop("container-fps") or self._prop("estimated-vf-fps")
 
     def get_stream_info(self) -> dict:
         """Snapshot of what is playing — safe to call any time (missing values are None)."""

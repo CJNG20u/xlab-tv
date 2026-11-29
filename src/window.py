@@ -45,6 +45,7 @@ from .overlays.channel_drawer import (ALL, FAVORITES, GROUP_PREFIX, ChannelDrawe
 from .overlays.common import LogoCache, contains, fmt_time, label, now_next, stream_stats  # noqa: E402
 from .overlays.info_banner import InfoBanner  # noqa: E402
 from .overlays.number_osd import NumberOSD  # noqa: E402
+from .display import FrameRateMatcher  # noqa: E402
 from .player import Player  # noqa: E402
 from .recorder import Recorder  # noqa: E402
 from .recorder import default_dir as default_record_dir  # noqa: E402
@@ -93,6 +94,8 @@ window.xlab dropdown:focus-within > button {
 """ + OVERLAY_CSS + VIEWS_CSS + SETTINGS_CSS + MULTIVIEW_CSS
 
 PROGRESS_SAVE_S = 10
+# Buttons that can be given another job on live TV (Settings > Remote control).
+REMAPPABLE = ("DPAD_LEFT", "DPAD_RIGHT", "DPAD_UP", "DPAD_DOWN", "OK_SHORT", "OK_LONG")
 SEEK_SHORT, SEEK_LONG, SEEK_BACK = 30, 600, -10
 
 
@@ -164,6 +167,8 @@ class XlabWindow(Adw.ApplicationWindow):
         self.sleep_until = 0
         self.sleep_minutes = 0
         self.unlocked = False          # parental PIN entered this session
+        self.afr = FrameRateMatcher()
+        self._external = None          # running external player process
         self._apply_profile_mode()
         self.apply_player_settings()
         self.apply_theme()
@@ -193,6 +198,8 @@ class XlabWindow(Adw.ApplicationWindow):
             buffer_mb=self.setting("buffer_mb", 64),
             audio_delay_ms=self.setting("audio_delay_ms", 0),
             timeshift_min=self.setting("timeshift_min", 0),
+            passthrough=self.setting("passthrough", "off"),
+            audio_channels=self.setting("audio_channels", "auto"),
         )
 
     def open_hidden_items(self):
@@ -219,6 +226,113 @@ class XlabWindow(Adw.ApplicationWindow):
                     transparency=self.setting("transparency", "normal"))
         self.banner.timeout = self.setting("banner_s", 5)
 
+    # -- remapped buttons / external player ----------------------------------- #
+
+    def run_mapped(self, what: str):
+        """Run a remote-button action chosen in Settings > Remote control."""
+        cur = self.current
+        match what:
+            case "channels":
+                self.banner.hide()
+                self.drawer.open()
+            case "guide":
+                self.open_guide()
+            case "next":
+                self.zap(1)
+            case "prev":
+                self.zap(-1)
+            case "recall":
+                self.recall()
+            case "banner":
+                if self.banner.is_visible():
+                    self.banner.hide()
+                else:
+                    self._show_banner()
+            case "actions":
+                self._show_banner(None)
+                self.banner.focus_pills()
+            case "favorites":
+                self.banner.hide()
+                self.drawer.open_category(FAVORITES)
+            case "search":
+                self.banner.hide()
+                self.drawer.open()
+                self.drawer.enter_search()
+            case "multiview":
+                self.open_multiview()
+            case "settings":
+                self.open_settings()
+            case "record" if cur is not None:
+                self.record_now(cur)
+            case "audio":
+                self.cycle_audio()
+            case "subtitles":
+                self.cycle_subtitles()
+            case "external" if cur is not None:
+                self.open_external(cur["stream_url"], cur["name"])
+            case "menu" if cur is not None:
+                self.open_channel_menu(cur, self.current_number)
+            case _:
+                pass
+
+    def external_player_cmd(self, url: str) -> list[str] | None:
+        choice = self.setting("external_player", "off")
+        ua = parsers.USER_AGENT
+        exe = {"vlc": "vlc", "mpv": "mpv", "celluloid": "celluloid"}.get(choice)
+        if exe is None or not shutil.which(exe):
+            return None
+        if exe == "vlc":
+            return ["vlc", "--fullscreen", "--play-and-exit", f"--http-user-agent={ua}", url]
+        if exe == "mpv":
+            return ["mpv", "--fs", f"--user-agent={ua}", "--force-window=immediate", url]
+        return ["celluloid", url]
+
+    def external_player_name(self) -> str | None:
+        choice = self.setting("external_player", "off")
+        return {"vlc": "VLC", "mpv": "mpv", "celluloid": "Celluloid"}.get(choice)
+
+    def open_external(self, url: str, title: str, back=None):
+        """Hand a stream to VLC / mpv / Celluloid; our player stops until it closes."""
+        name = self.external_player_name()
+        if name is None:
+            self.toast("Choose an external player in Settings > Playback", 3)
+            return
+        if self.external_player_cmd("x") is None:
+            self.toast(f"{name} isn't installed (sudo dnf install {name.lower()})", 4)
+            return
+
+        def launch(real):
+            cmd = self.external_player_cmd(real)
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                self.toast(f"Couldn't start {name}: {e.strerror}", 4)
+                return
+            self._external = proc
+            for layer in (self.menu, self.guide, self.drawer):
+                if layer.is_open():
+                    layer.close()
+            self.banner.hide()
+            self.player.stop()
+            self.splash.set_label(f"Playing “{title}” in {name} — close it to come back")
+            self.splash.set_visible(True)
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, lambda *_: self._external_done(back))
+        self.resolve_async(url, launch)
+
+    def _external_done(self, back=None):
+        self._external = None
+        self.splash.set_label("Press OK to browse channels")
+        self.present()
+        if back is not None:
+            back()
+        elif self.mode in ("live", None) and self.current is not None:
+            ch = self.current
+            self.current = None
+            key = ch["category_id"] if ch["category_id"] is not None else ALL
+            self.tune(ch, None, key, channels_for(self.conn, key))
+        self._check_focus_soon()
+
     # -- multiview ------------------------------------------------------------ #
 
     def _make_tile_player(self):
@@ -226,7 +340,9 @@ class XlabWindow(Adw.ApplicationWindow):
         p.set_user_agent(parsers.USER_AGENT)
         p.apply_settings(hwdec=self.setting("hwdec", "auto-copy-safe"),
                          buffer_mb=self.setting("buffer_mb", 64),
-                         audio_delay_ms=self.setting("audio_delay_ms", 0), timeshift_min=0)
+                         audio_delay_ms=self.setting("audio_delay_ms", 0), timeshift_min=0,
+                         passthrough=self.setting("passthrough", "off"),
+                         audio_channels=self.setting("audio_channels", "auto"))
         return p
 
     def open_multiview(self, channel=None):
@@ -996,6 +1112,19 @@ class XlabWindow(Adw.ApplicationWindow):
     def _on_playback_started(self, _p):
         if self.banner.is_visible():
             self.banner.refresh()
+        if self.setting("afr", 0) and self.afr.available():
+            GLib.timeout_add(1500, self._match_frame_rate)   # fps is known once frames flow
+
+    def _match_frame_rate(self):
+        fps = self.player.video_fps()
+
+        def work():
+            label_ = self.afr.match(fps)
+            if label_:
+                GLib.idle_add(lambda: self.toast(f"Display {label_} for {fps:.3g} fps video", 2) and False)
+        if fps:
+            threading.Thread(target=work, name="afr", daemon=True).start()
+        return GLib.SOURCE_REMOVE
 
     def _on_playback_error(self, _p, msg):
         self._play_failed = True
@@ -1089,6 +1218,10 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def play_media(self, req: PlayRequest):
         """Play a movie / episode full screen (from the browser)."""
+        if self.setting("external_vod", 0) and self.external_player_name():
+            self.vod.suspend()
+            self.open_external(req.url, req.title, back=lambda: self.vod.resume())
+            return
         self._end_media()
         self.mode = "vod"
         self.media = req
@@ -1328,6 +1461,10 @@ class XlabWindow(Adw.ApplicationWindow):
         items.append(MenuItem("Stop Recording" if rec is not None and rec["status"] == "recording"
                               else "Record Now", lambda: self.record_now(channel)))
         items.append(MenuItem("Watch in Multiview", lambda: self.open_multiview(channel)))
+        ext = self.external_player_name()
+        if ext:
+            items.append(MenuItem(f"Open in {ext}", lambda: self.open_external(channel["stream_url"],
+                                                                                channel["name"])))
         items.append(MenuItem("Rename Channel", lambda: self._rename_channel(channel)))
         items.append(MenuItem("Add to Group…", lambda: self._group_picker(channel)))
         gkey = self.drawer.cat_key if self.drawer.is_open() else self.zap_key
@@ -1728,6 +1865,10 @@ class XlabWindow(Adw.ApplicationWindow):
                 self.numbers.cancel()
                 return True
 
+        mapped = self.setting(f"remap_{action.name}", "default") if action.name in REMAPPABLE else "default"
+        if mapped != "default":
+            self.run_mapped(mapped)
+            return True
         tivimate = self.setting("remote_layout", "tivimate") == "tivimate"
         match action:
             case Action.GUIDE:
@@ -1845,6 +1986,8 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _on_close(self, *_):
         self.multiview.close()
+        if self.setting("afr", 0):
+            self.afr.restore()
         if self.mode == "vod":
             self._save_progress(final=True)
         self.recorder.shutdown()
