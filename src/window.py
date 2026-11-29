@@ -144,6 +144,87 @@ class XlabWindow(Adw.ApplicationWindow):
         self.connect("notify::focus-widget", self._on_focus_moved)
         GLib.idle_add(self._auto_tune)
         GLib.timeout_add_seconds(2, self._check_codecs_at_start)
+        self._sleep_timer = 0
+        self._sleep_warn = 0
+        self.sleep_until = 0
+        self.sleep_minutes = 0
+        self.apply_player_settings()
+        GLib.timeout_add_seconds(30, self._auto_refresh)
+        GLib.timeout_add_seconds(15 * 60, self._auto_refresh_tick)
+
+    # -- settings ------------------------------------------------------------ #
+
+    def setting(self, key: str, default):
+        v = db.get_setting(self.conn, key)
+        if v is None:
+            return default
+        try:
+            return type(default)(v)
+        except (TypeError, ValueError):
+            return default
+
+    def apply_player_settings(self):
+        self.player.apply_settings(
+            hwdec=self.setting("hwdec", "auto-copy-safe"),
+            buffer_mb=self.setting("buffer_mb", 64),
+            audio_delay_ms=self.setting("audio_delay_ms", 0),
+        )
+
+    def open_settings(self):
+        dlg = SettingsDialog(self)
+        dlg.connect("closed", lambda *_: self._check_focus_soon())
+        dlg.present(self)
+        self._check_focus_soon()
+
+    def _auto_refresh_tick(self):
+        self._auto_refresh()
+        return GLib.SOURCE_CONTINUE
+
+    def _auto_refresh(self):
+        """Re-import playlists (and guides) older than the chosen interval."""
+        hours = self.setting("auto_refresh_h", 0)
+        if hours > 0:
+            cutoff = time.time() - hours * 3600
+            for pl in db.list_playlists(self.conn):
+                if (pl["last_updated"] or 0) < cutoff:
+                    log.info("auto-refresh: %s", pl["name"])
+                    self.import_playlist(pl["id"], quiet=True)
+        return GLib.SOURCE_REMOVE
+
+    def set_sleep_timer(self, minutes: int):
+        for attr in ("_sleep_timer", "_sleep_warn"):
+            if getattr(self, attr):
+                GLib.source_remove(getattr(self, attr))
+                setattr(self, attr, 0)
+        self.sleep_until = 0
+        self.sleep_minutes = 0
+        if minutes <= 0:
+            self.toast("Sleep timer off", 2)
+            return
+        self.sleep_minutes = minutes
+        self.sleep_until = time.time() + minutes * 60
+        self._sleep_timer = GLib.timeout_add_seconds(minutes * 60, self._sleep_fire)
+        if minutes > 1:
+            self._sleep_warn = GLib.timeout_add_seconds((minutes - 1) * 60, self._sleep_warning)
+        self.toast(f"Sleep timer: playback stops in {minutes} min", 3)
+
+    def _sleep_warning(self):
+        self._sleep_warn = 0
+        self.toast("Sleep timer: stopping in 1 minute — open Settings to cancel", 10)
+        return GLib.SOURCE_REMOVE
+
+    def _sleep_fire(self):
+        self._sleep_timer = 0
+        self.sleep_until = 0
+        self.sleep_minutes = 0
+        if self.mode == "vod":
+            self._save_progress(final=True)
+        self._end_media()
+        self.mode = None
+        self.player.stop()
+        self.splash.set_label("Sleep timer — playback stopped. Press OK to watch again")
+        self.splash.set_visible(True)
+        return GLib.SOURCE_REMOVE
 
     # -- Codecs ------------------------------------------------------------- #
 
@@ -253,6 +334,7 @@ class XlabWindow(Adw.ApplicationWindow):
             get_playing=lambda: (self.current, self.zap_key),
             is_blocked=lambda: self.menu.is_open() or self.get_visible_dialog() is not None,
             on_closed=self._check_focus_soon,
+            on_media=self.open_media_item,
         )
         overlay.add_overlay(self.drawer)
 
@@ -576,7 +658,7 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def _on_nav(self, name: str):
         if name == "settings":
-            self.open_playlist_manager()
+            self.open_settings()
         elif name == "guide":
             self.open_guide()
         elif name in ("movies", "series"):
@@ -602,6 +684,12 @@ class XlabWindow(Adw.ApplicationWindow):
             self.player.stop()
         self.splash.set_visible(False)
         self.vod.open(kind)
+        self._check_focus_soon()
+
+    def open_media_item(self, row):
+        """A movie / series picked from search: open its detail page."""
+        self.open_vod("series" if row["stream_type"] == "series" else "movies")
+        self.vod.open_item(row)
         self._check_focus_soon()
 
     def _on_vod_closed(self):
@@ -719,6 +807,65 @@ class XlabWindow(Adw.ApplicationWindow):
             self.unfullscreen()
         else:
             self.fullscreen()
+
+    # -- playlist import (shared by the Playlist Manager and auto-refresh) ----- #
+
+    def import_playlist(self, playlist_id: int, on_done=None, quiet: bool = False):
+        """Re-download a playlist (and its guide) in a background thread."""
+        win = self
+
+        def work():
+            # Own connection: sqlite connections aren't safe to share across threads mid-transaction.
+            conn = db.connect()
+            try:
+                pl = db.get_playlist(conn, playlist_id)
+                if pl["type"] == "xtream":
+                    client = parsers.XtreamClient(pl["url"], pl["username"], pl["password"])
+                    counts = parsers.import_xtream(conn, playlist_id, client)
+                    msg = f'{pl["name"]}: {counts.get("live", 0)} channels'
+                else:
+                    try:
+                        n = parsers.import_m3u(conn, playlist_id, parsers.load_m3u(pl["url"]))
+                    except parsers.PlaylistHTTPError:
+                        # get.php links from Xtream panels: the panel may block M3U downloads
+                        # (e.g. HTTP 884) but still serve player_api.php, like TiviMate uses.
+                        login = parsers.xtream_login_from_url(pl["url"])
+                        if not login:
+                            raise
+                        client = parsers.XtreamClient(*login)
+                        client.authenticate()
+                        server, user, pw = login
+                        db.update_playlist(conn, playlist_id, pl["name"], "xtream", server, user, pw,
+                                           pl["epg_url"])
+                        n = parsers.import_xtream(conn, playlist_id, client).get("live", 0)
+                        GLib.idle_add(done, f'{pl["name"]}: M3U download blocked — switched to Xtream Codes', False)
+                    msg = f'{pl["name"]}: {n} channels'
+                GLib.idle_add(done, msg, False)
+                epg = db.get_playlist(conn, playlist_id)["epg_url"]
+                if epg:
+                    try:
+                        # Keep as much past guide as the longest catch-up archive (min. 1 day).
+                        keep_days = max(1, min(14, db.max_catchup_days(conn)))
+                        progs = parsers.import_xmltv(conn, epg, prune_before=int(time.time()) - keep_days * 86400)
+                        GLib.idle_add(done, f"Guide: {progs} programmes", False)
+                    except Exception as e:  # guide failures shouldn't hide the channel import
+                        log.warning("EPG import failed: %s", e)
+                        GLib.idle_add(done, f"Guide import failed: {e}", True)
+            except Exception as e:
+                log.exception("playlist import failed")
+                GLib.idle_add(done, f"Import failed: {e}", True)
+            finally:
+                conn.close()
+
+        def done(msg, error):
+            if error or not quiet:
+                win.toast(msg, 4)
+            win.reload()
+            if on_done is not None:
+                on_done()
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, name="import", daemon=True).start()
 
     # -- Playlist Manager ----------------------------------------------------- #
 
@@ -869,6 +1016,82 @@ class XlabWindow(Adw.ApplicationWindow):
 
 
 # --------------------------------------------------------------------------- #
+# Settings dialog
+# --------------------------------------------------------------------------- #
+
+HWDEC_CHOICES = (("auto-copy-safe", "Hardware (safe)"), ("auto-safe", "Hardware (direct)"),
+                 ("no", "Software"))
+BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (150 MB)"),
+                  (400, "Very large (400 MB)"))
+DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
+REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
+SLEEP_CHOICES = ((0, "Off"), (15, "15 minutes"), (30, "30 minutes"), (45, "45 minutes"),
+                 (60, "1 hour"), (90, "1½ hours"), (120, "2 hours"))
+
+
+class SettingsDialog(Adw.PreferencesDialog):
+    """D-pad friendly settings: every option is a ComboRow (OK opens it, ▲▼ picks)."""
+
+    def __init__(self, win: XlabWindow):
+        super().__init__(title="Settings")
+        self.win = win
+        self.set_search_enabled(False)
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        general = Adw.PreferencesGroup(title="General")
+        page.add(general)
+        playlists = Adw.ButtonRow(title="Manage playlists", end_icon_name="go-next-symbolic") \
+            if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Manage playlists", activatable=True)
+        playlists.connect("activated", lambda *_: self._open_playlists())
+        general.add(playlists)
+        self._combo(general, "Refresh playlists & guide", "Re-download automatically in the background",
+                    REFRESH_CHOICES, win.setting("auto_refresh_h", 0), self._set_refresh)
+        left = int((win.sleep_until - time.time()) // 60) + 1 if win.sleep_until else 0
+        self.sleep_row = self._combo(
+            general, "Sleep timer",
+            f"Stops in about {left} min" if left > 0 else "Stop playback after a while",
+            SLEEP_CHOICES, win.sleep_minutes if left > 0 else 0, self._set_sleep)
+
+        play = Adw.PreferencesGroup(title="Playback",
+                                    description="Try Software decoding if video is black or stutters")
+        page.add(play)
+        self._combo(play, "Video decoder", None, HWDEC_CHOICES,
+                    win.setting("hwdec", "auto-copy-safe"), lambda v: self._set("hwdec", v))
+        self._combo(play, "Buffer size", "Bigger helps unstable streams, applies on next channel",
+                    BUFFER_CHOICES, win.setting("buffer_mb", 64), lambda v: self._set("buffer_mb", v))
+        self._combo(play, "Audio delay", "Shift audio if lips and sound are out of sync",
+                    DELAY_CHOICES, win.setting("audio_delay_ms", 0), lambda v: self._set("audio_delay_ms", v))
+
+    def _combo(self, group, title, subtitle, choices, current, on_change):
+        row = Adw.ComboRow(title=title, model=Gtk.StringList.new([c[1] for c in choices]))
+        if subtitle:
+            row.set_subtitle(subtitle)
+        values = [c[0] for c in choices]
+        row.set_selected(values.index(current) if current in values else 0)
+        row.connect("notify::selected", lambda r, _p: on_change(values[r.get_selected()]))
+        group.add(row)
+        return row
+
+    def _set(self, key, value):
+        db.set_setting(self.win.conn, key, value)
+        self.win.apply_player_settings()
+
+    def _set_refresh(self, hours):
+        db.set_setting(self.win.conn, "auto_refresh_h", hours)
+        if hours:
+            self.win._auto_refresh()
+
+    def _set_sleep(self, minutes):
+        self.win.set_sleep_timer(minutes)
+        self.sleep_row.set_subtitle(f"Stops in {minutes} min" if minutes else "Stop playback after a while")
+
+    def _open_playlists(self):
+        self.close()
+        GLib.idle_add(lambda: self.win.open_playlist_manager() and False)
+
+
+# --------------------------------------------------------------------------- #
 # Playlist Manager dialog
 # --------------------------------------------------------------------------- #
 
@@ -1010,56 +1233,5 @@ class PlaylistManager(Adw.PreferencesDialog):
 
     def _import(self, playlist_id: int):
         self.add_toast(Adw.Toast(title="Importing… this can take a minute", timeout=2))
-        win = self.win
-
-        def work():
-            # Own connection: sqlite connections aren't safe to share across threads mid-transaction.
-            conn = db.connect()
-            try:
-                pl = db.get_playlist(conn, playlist_id)
-                if pl["type"] == "xtream":
-                    client = parsers.XtreamClient(pl["url"], pl["username"], pl["password"])
-                    counts = parsers.import_xtream(conn, playlist_id, client)
-                    msg = f'{pl["name"]}: {counts.get("live", 0)} channels'
-                else:
-                    try:
-                        n = parsers.import_m3u(conn, playlist_id, parsers.load_m3u(pl["url"]))
-                    except parsers.PlaylistHTTPError:
-                        # get.php links from Xtream panels: the panel may block M3U downloads
-                        # (e.g. HTTP 884) but still serve player_api.php, like TiviMate uses.
-                        login = parsers.xtream_login_from_url(pl["url"])
-                        if not login:
-                            raise
-                        client = parsers.XtreamClient(*login)
-                        client.authenticate()
-                        server, user, pw = login
-                        db.update_playlist(conn, playlist_id, pl["name"], "xtream", server, user, pw,
-                                           pl["epg_url"])
-                        n = parsers.import_xtream(conn, playlist_id, client).get("live", 0)
-                        GLib.idle_add(done, f'{pl["name"]}: M3U download blocked — switched to Xtream Codes', False)
-                    msg = f'{pl["name"]}: {n} channels'
-                GLib.idle_add(done, msg, False)
-                epg = db.get_playlist(conn, playlist_id)["epg_url"]
-                if epg:
-                    try:
-                        # Keep as much past guide as the longest catch-up archive (min. 1 day).
-                        keep_days = max(1, min(14, db.max_catchup_days(conn)))
-                        progs = parsers.import_xmltv(conn, epg, prune_before=int(time.time()) - keep_days * 86400)
-                        GLib.idle_add(done, f"Guide: {progs} programmes", False)
-                    except Exception as e:  # guide failures shouldn't hide the channel import
-                        log.warning("EPG import failed: %s", e)
-                        GLib.idle_add(done, f"Guide import failed: {e}", True)
-            except Exception as e:
-                log.exception("playlist import failed")
-                GLib.idle_add(done, f"Import failed: {e}", True)
-            finally:
-                conn.close()
-
-        def done(msg, _error):
-            win.toast(msg, 4)
-            win.reload()
-            if self.get_root() is not None:
-                self._refresh()
-            return GLib.SOURCE_REMOVE
-
-        threading.Thread(target=work, name="import", daemon=True).start()
+        self.win.import_playlist(playlist_id,
+                                 on_done=lambda: self.get_root() is not None and self._refresh())

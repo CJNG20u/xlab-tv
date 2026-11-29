@@ -249,6 +249,21 @@ class Player(Gtk.GLArea):
             self.set_margin_top(top)
             self.set_margin_end(end)
 
+    def apply_settings(self, hwdec: str | None = None, buffer_mb: int | None = None,
+                       audio_delay_ms: int | None = None) -> None:
+        """Change decoder / buffer / A-V sync on the fly (takes effect on the next stream
+        for the buffer, immediately for the others)."""
+        try:
+            if hwdec:
+                self.mpv["hwdec"] = os.environ.get("XLAB_HWDEC", hwdec)
+            if buffer_mb:
+                self.mpv["demuxer-max-bytes"] = f"{int(buffer_mb)}MiB"
+                self.mpv["demuxer-readahead-secs"] = max(5, min(60, int(buffer_mb) // 4))
+            if audio_delay_ms is not None:
+                self.mpv["audio-delay"] = audio_delay_ms / 1000.0
+        except (mpv.ShutdownError, RuntimeError, AttributeError, TypeError) as e:
+            log.warning("could not apply player settings: %s", e)
+
     def stop(self) -> None:
         self.current_url = None
         self.mpv.command("stop")

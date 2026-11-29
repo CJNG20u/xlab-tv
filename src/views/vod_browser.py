@@ -438,6 +438,11 @@ class VodBrowser(Gtk.Revealer):
         self.zone = "grid" if self.store.get_n_items() else "ribbon"
         self._focus_soon()
 
+    def open_item(self, row):
+        """Open the detail page of one movie / series (e.g. picked from search)."""
+        self.open("series" if row["stream_type"] == "series" else "movies")
+        self._open_detail(self._media_item(row))
+
     def resume(self, finished_episode: str | None = None):
         """Back from playback: show the same page again with fresh progress."""
         self._show(True)

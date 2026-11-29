@@ -128,10 +128,16 @@ class CategoryItem(GObject.Object):
 
 
 class ChannelItem(GObject.Object):
-    def __init__(self, channel, number: int):
+    """A row in the channel list. Search results reuse it for every kind of match:
+    ``kind`` is ``live`` (channel), ``program`` (a guide show on ``channel``),
+    ``vod`` or ``series``; ``note`` replaces the now-playing line."""
+
+    def __init__(self, channel, number: int, kind: str = "live", note: str | None = None):
         super().__init__()
         self.channel = channel
         self.number = number
+        self.kind = kind
+        self.note = note
         self._epg = (None, None)
         self._epg_until = 0
 
@@ -143,6 +149,46 @@ class ChannelItem(GObject.Object):
             edge = cur["end_ts"] if cur else (nxt["start_ts"] if nxt else now + 600)
             self._epg_until = min(edge, now + 600)
         return self._epg
+
+
+def _when(start_ts: int, end_ts: int, now: int) -> str:
+    if start_ts <= now < end_ts:
+        return "Now"
+    day = time.localtime(start_ts)
+    today = time.localtime(now)
+    clock = fmt_time(start_ts)
+    if day.tm_yday == today.tm_yday and day.tm_year == today.tm_year:
+        return clock
+    return time.strftime("%a ", day) + clock
+
+
+def universal_search(conn, text: str, limit: int = 120) -> list[ChannelItem]:
+    """Channels, then shows in the guide (airing now or later), then movies and series."""
+    now = int(time.time())
+    items: list[ChannelItem] = []
+    for i, ch in enumerate(db.search_channels(conn, text, limit=limit, stream_type="live"), 1):
+        items.append(ChannelItem(ch, i))
+
+    # Guide matches: show each programme on the first visible channel carrying its EPG id.
+    seen: set[tuple[int, int]] = set()
+    by_epg: dict[str, object] = {}
+    for p in db.search_programs(conn, text, limit=limit, from_ts=now):
+        epg_id = p["channel_epg_id"]
+        if epg_id not in by_epg:
+            by_epg[epg_id] = conn.execute(
+                "SELECT * FROM channels WHERE epg_channel_id=? AND stream_type='live' AND hidden=0 "
+                "ORDER BY position LIMIT 1", (epg_id,)).fetchone()
+        ch = by_epg[epg_id]
+        if ch is None or (ch["id"], p["start_ts"]) in seen:
+            continue
+        seen.add((ch["id"], p["start_ts"]))
+        items.append(ChannelItem(ch, 0, "program",
+                                 f'{_when(p["start_ts"], p["end_ts"], now)}  {p["title"]}  ·  {ch["name"]}'))
+
+    for kind, label_ in (("vod", "Movie"), ("series", "Series")):
+        for row in db.search_channels(conn, text, limit=limit // 2, stream_type=kind):
+            items.append(ChannelItem(row, 0, kind, label_))
+    return items
 
 
 def live_category_items(conn) -> list[CategoryItem]:
@@ -216,7 +262,7 @@ class ChannelRowWidget(Gtk.Box):
     def bind(self, item: ChannelItem, conn, playing_id):
         self.item = item
         ch = item.channel
-        self.num.set_label(str(item.number))
+        self.num.set_label({"vod": "Movie", "series": "Series", "program": "Show"}.get(item.kind, str(item.number)))
         self.name.set_label(ch["name"])
         self.star.set_visible(bool(ch["is_favorite"]))
         self.logos.set_picture(self.logo, ch["logo_url"])
@@ -231,6 +277,10 @@ class ChannelRowWidget(Gtk.Box):
 
     def refresh(self, conn, now: int):
         if self.item is None:
+            return
+        if self.item.note is not None:
+            self.now.set_label(self.item.note)
+            self.bar.set_visible(False)
             return
         cur, _nxt = self.item.epg(conn, now)
         self.now.set_label(f'{fmt_time(cur["start_ts"])}  {cur["title"]}' if cur else "No information")
@@ -258,13 +308,14 @@ class ChannelDrawer(Gtk.Revealer):
     """
 
     def __init__(self, conn, logos: LogoCache, *, on_tune, on_menu, on_nav, get_playing,
-                 is_blocked, on_closed):
+                 is_blocked, on_closed, on_media=None):
         super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_RIGHT,
                          transition_duration=200, halign=Gtk.Align.START, valign=Gtk.Align.FILL,
                          reveal_child=False)
         self.conn = conn
         self.logos = logos
         self._on_tune, self._on_menu, self._on_nav = on_tune, on_menu, on_nav
+        self._on_media = on_media     # (row) -> open a movie / series found by search
         self._get_playing, self._is_blocked, self._on_closed = get_playing, is_blocked, on_closed
 
         self.zone = "chans"           # rail | cats | chans | osk | entry
@@ -505,23 +556,26 @@ class ChannelDrawer(Gtk.Revealer):
         p = self.cat_sel.get_selected()
         return 0 if p == Gtk.INVALID_LIST_POSITION else p
 
-    def _load_channels(self, key, rows=None, heading=None):
-        rows = channels_for(self.conn, key) if rows is None else rows
-        self.chan_store.splice(0, self.chan_store.get_n_items(),
-                               [ChannelItem(ch, i) for i, ch in enumerate(rows, 1)])
+    def _load_channels(self, key, rows=None, heading=None, items=None):
+        if items is None:
+            rows = channels_for(self.conn, key) if rows is None else rows
+            items = [ChannelItem(ch, i) for i, ch in enumerate(rows, 1)]
+        rows = items
+        self.chan_store.splice(0, self.chan_store.get_n_items(), items)
         if heading is None:
             i = self._find_cat(key)
             heading = self.cat_store.get_item(i).title if i is not None else "Channels"
         self.heading.set_label(heading)
         n = len(rows)
-        self.count_lbl.set_label(f"{n} channel{'s' * (n != 1)}")
+        noun = "result" if self._searching else "channel"
+        self.count_lbl.set_label(f"{n} {noun}{'s' * (n != 1)}")
         if n:
             self.chan_stack.set_visible_child_name("list")
         else:
             if self._searching:
                 q = self.entry.get_text().strip()
-                self.empty.set_label(f"No channels match “{q}”" if q else
-                                     "Type a channel name with the keyboard above")
+                self.empty.set_label(f"Nothing matches “{q}”" if q else
+                                     "Search channels, shows, movies and series")
             elif not self._has_playlists:
                 self.empty.set_label("No playlists yet\n\nPress ◀ twice → Settings to add one")
             elif key == FAVORITES:
@@ -651,7 +705,10 @@ class ChannelDrawer(Gtk.Revealer):
         elif a in (Action.OK_LONG, Action.INFO):
             if n:
                 item = self.chan_store.get_item(self._chan_pos)
-                self._on_menu(item.channel, item.number, "menu" if a is Action.OK_LONG else "info")
+                if item.kind in ("vod", "series"):
+                    self._tune_at(self._chan_pos)   # options live on the detail page
+                else:
+                    self._on_menu(item.channel, item.number, "menu" if a is Action.OK_LONG else "info")
         elif a is Action.BACK:
             if self._searching:
                 self.exit_search()
@@ -795,7 +852,12 @@ class ChannelDrawer(Gtk.Revealer):
     def _tune_at(self, pos: int):
         if pos >= self.chan_store.get_n_items():
             return
-        ch = self.chan_store.get_item(pos).channel
+        item = self.chan_store.get_item(pos)
+        ch = item.channel
+        if item.kind in ("vod", "series"):
+            if self._on_media is not None:
+                self._on_media(ch)
+            return
         if self._searching:
             # Zap within the channel's own group, like TiviMate does after a search.
             key = ch["category_id"] if ch["category_id"] is not None else ALL
@@ -852,13 +914,13 @@ class ChannelDrawer(Gtk.Revealer):
             return
         q = self.entry.get_text().strip()
         try:
-            rows = db.search_channels(self.conn, q, limit=300, stream_type="live") if q else []
+            items = universal_search(self.conn, q) if q else []
         except Exception as e:  # malformed FTS query can't happen via fts_query, but be safe
             log.warning("search failed: %s", e)
-            rows = []
+            items = []
         self._chan_pos = 0
-        self._load_channels(None, rows, heading="Search")
-        if self.zone == "chans" and not rows:
+        self._load_channels(None, heading="Search", items=items)
+        if self.zone == "chans" and not items:
             self._go("osk")
 
     def _osk_press(self, key: str):
