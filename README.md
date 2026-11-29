@@ -10,6 +10,9 @@
 
 xStreamLab is a native IPTV player for Fedora desktops and Linux home theater PCs. Add your own IPTV playlist or provider account, then browse live TV, movies, and series with a remote or keyboard. The app uses GTK 4, libadwaita, and mpv. Bring your own streams and program guide data.
 
+<img width="1906" height="1070" alt="image" src="https://github.com/user-attachments/assets/dbd38dbb-90da-44c4-b772-60b14a200605" />
+
+
 ## Why xStream?
 
 - **Built for the couch.** Browse channels, check what's on, and switch streams with a D-pad. Use a keyboard, a USB or Bluetooth remote, or HDMI-CEC on compatible hardware.
