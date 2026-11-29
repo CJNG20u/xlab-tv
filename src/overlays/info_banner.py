@@ -171,8 +171,12 @@ class InfoBanner(Gtk.Revealer):
     def pills_focused(self) -> bool:
         return self._pills_focused
 
-    def show(self, channel, number: int, timeout: int | None = BANNER_S):
+    timeout = BANNER_S    # seconds visible after a zap (Settings > Appearance)
+
+    def show(self, channel, number: int, timeout: int | None = -1):
         """Show (or refresh) the banner for ``channel``; ``timeout=None`` keeps it up."""
+        if timeout == -1:
+            timeout = self.timeout
         changed = self.channel is None or channel["id"] != self.channel["id"]
         self.channel = channel
         self.num.set_label(str(number) if number else "")
@@ -358,14 +362,14 @@ class InfoBanner(Gtk.Revealer):
                 self.restore_focus()
             else:
                 self._set_zone(None)
-                self._arm(BANNER_S)
+                self._arm(self.timeout)
         elif a is Action.BACK:
             self._set_zone(None)
-            self._arm(BANNER_S)
+            self._arm(self.timeout)
         else:
             return False
         return True
 
     def _press(self, key: str):
-        self._arm(PILLS_IDLE_S if self._pills_focused else BANNER_S)
+        self._arm(PILLS_IDLE_S if self._pills_focused else self.timeout)
         self._on_pill(key)

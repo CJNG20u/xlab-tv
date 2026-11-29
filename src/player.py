@@ -249,6 +249,12 @@ class Player(Gtk.GLArea):
             self.set_margin_top(top)
             self.set_margin_end(end)
 
+    def set_user_agent(self, ua: str) -> None:
+        try:
+            self.mpv["user-agent"] = ua
+        except (mpv.ShutdownError, RuntimeError, AttributeError, TypeError) as e:
+            log.warning("could not set user agent: %s", e)
+
     def apply_settings(self, hwdec: str | None = None, buffer_mb: int | None = None,
                        audio_delay_ms: int | None = None, timeshift_min: int | None = None) -> None:
         """Change decoder / buffer / A-V sync on the fly (takes effect on the next stream

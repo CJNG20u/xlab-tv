@@ -717,3 +717,30 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(cmd[0], "ffmpeg")
         self.assertIn("copy", cmd)
         self.assertEqual(cmd[-1], "/tmp/x.ts")
+
+
+class ThemeTest(unittest.TestCase):
+    def test_themed_css(self):
+        from src import theme
+        css = (".a { color: #1E90FF; background-color: #0B0E14; font-size: 20px; }\n"
+               ".b { background-color: rgba(11, 14, 20, 0.92); }\n"
+               ".c { background-image: linear-gradient(rgba(11,14,20,0.96), rgba(16, 20, 28, 0.5)); }")
+        self.assertIn("#1E90FF", theme.themed_css(css))
+        out = theme.themed_css(css, accent="#2EB872", bg_key="oled", font_scale=1.3, transparency="less")
+        self.assertNotIn("#1E90FF", out.split("@define-color")[0])
+        self.assertIn("color: #2EB872", out)
+        self.assertIn("background-color: #000000", out)
+        self.assertIn("font-size: 26px", out)
+        self.assertIn("rgba(0, 0, 0, 0.976)", out)
+        self.assertIn("rgba(10, 10, 10, 0.85)", out)
+        self.assertIn("accent_bg_color #2EB872", out)
+        self.assertIn("#1E90FF", theme.themed_css(css, accent="not-a-colour"))
+
+    def test_user_agent_is_runtime_setting(self):
+        from src import recorder
+        old = parsers.USER_AGENT
+        try:
+            parsers.USER_AGENT = "MyBox/1.0"
+            self.assertIn("MyBox/1.0", recorder.ffmpeg_cmd("http://h/1.ts", "/tmp/x.ts"))
+        finally:
+            parsers.USER_AGENT = old

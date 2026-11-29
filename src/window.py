@@ -37,7 +37,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import db, parsers  # noqa: E402
+from . import db, parsers, theme  # noqa: E402
 from .overlays import CSS as OVERLAY_CSS  # noqa: E402
 from .overlays.channel_drawer import (ALL, FAVORITES, GROUP_PREFIX, ChannelDrawer, ChannelMenu,  # noqa: E402
                                       MenuItem, channels_for)
@@ -51,6 +51,8 @@ from .remote_input import Action, RemoteInput  # noqa: E402
 from .views import CSS as VIEWS_CSS  # noqa: E402
 from .views.common import PIP_RECT, fmt_clock  # noqa: E402
 from .views.epg_grid import EpgGrid  # noqa: E402
+from .views.settings_panel import CSS as SETTINGS_CSS  # noqa: E402
+from .views.settings_panel import SettingsPanel  # noqa: E402
 from .views.vod_browser import MYLIST, PlaybackOSD, PlayRequest, VodBrowser  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -85,17 +87,23 @@ window.xlab dropdown:focus-within > button {
   transform: scale(1.03);
 }
 .splash { font-size: 22px; color: alpha(#E8ECF4, 0.5); }
-""" + OVERLAY_CSS + VIEWS_CSS
+""" + OVERLAY_CSS + VIEWS_CSS + SETTINGS_CSS
 
 PROGRESS_SAVE_S = 10
 SEEK_SHORT, SEEK_LONG, SEEK_BACK = 30, 600, -10
 
 
-def install_css() -> None:
-    provider = Gtk.CssProvider()
-    provider.load_from_string(CSS)
-    Gtk.StyleContext.add_provider_for_display(
-        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+_css_provider: Gtk.CssProvider | None = None
+
+
+def install_css(**theme_args) -> None:
+    """(Re)load the app stylesheet with the appearance settings applied."""
+    global _css_provider
+    if _css_provider is None:
+        _css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), _css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    _css_provider.load_from_string(theme.themed_css(CSS, **theme_args))
 
 
 def _key_str(key) -> str:
@@ -152,6 +160,7 @@ class XlabWindow(Adw.ApplicationWindow):
         self.sleep_until = 0
         self.sleep_minutes = 0
         self.apply_player_settings()
+        self.apply_theme()
         GLib.timeout_add_seconds(30, self._auto_refresh)
         self.recorder = Recorder(self.conn, lambda: db.get_setting(self.conn, "record_dir"),
                                  on_change=lambda m: self.toast(m, 4))
@@ -170,6 +179,9 @@ class XlabWindow(Adw.ApplicationWindow):
             return default
 
     def apply_player_settings(self):
+        ua = (db.get_setting(self.conn, "user_agent") or "").strip()
+        parsers.USER_AGENT = ua or parsers.DEFAULT_USER_AGENT
+        self.player.set_user_agent(parsers.USER_AGENT)
         self.player.apply_settings(
             hwdec=self.setting("hwdec", "auto-copy-safe"),
             buffer_mb=self.setting("buffer_mb", 64),
@@ -183,11 +195,20 @@ class XlabWindow(Adw.ApplicationWindow):
         dlg.present(self)
         self._check_focus_soon()
 
-    def open_settings(self):
-        dlg = SettingsDialog(self)
-        dlg.connect("closed", lambda *_: self._check_focus_soon())
-        dlg.present(self)
+    def open_settings(self, section: str | None = None):
+        """TiviMate-style settings panel on the right; the video keeps playing."""
+        self.menu.close()
+        self.drawer.close()
+        self.banner.hide()
+        self.settings_panel.open(section)
         self._check_focus_soon()
+
+    def apply_theme(self):
+        install_css(accent=self.setting("accent", theme.DEFAULT_ACCENT),
+                    bg_key=self.setting("background", "midnight"),
+                    font_scale=self.setting("font_scale", 1.0),
+                    transparency=self.setting("transparency", "normal"))
+        self.banner.timeout = self.setting("banner_s", 5)
 
     # -- reminders & recordings ------------------------------------------------ #
 
@@ -480,6 +501,9 @@ class XlabWindow(Adw.ApplicationWindow):
         self.menu = ChannelMenu(on_closed=self._on_menu_closed)
         overlay.add_overlay(self.menu)
 
+        self.settings_panel = SettingsPanel(self, on_closed=self._check_focus_soon)
+        overlay.add_overlay(self.settings_panel)
+
         act = Gio.SimpleAction.new("toggle-fullscreen", None)
         act.connect("activate", lambda *_: self.toggle_fullscreen())
         self.add_action(act)
@@ -615,6 +639,12 @@ class XlabWindow(Adw.ApplicationWindow):
             key, rows = ALL, channels_for(self.conn, ALL)
         log.info("auto-tune to last channel: %s", ch["name"])
         self.tune(ch, None, key, rows)
+        startup = self.setting("startup", "last")
+        if startup == "list":
+            self.banner.hide()
+            self.drawer.open()
+        elif startup == "guide":
+            self.open_guide()
         return GLib.SOURCE_REMOVE
 
     def _on_playback_started(self, _p):
@@ -1146,6 +1176,8 @@ class XlabWindow(Adw.ApplicationWindow):
         dialog = self.get_visible_dialog()
         if dialog is not None:
             return dialog
+        if self.settings_panel.is_open():
+            return self.settings_panel
         for layer in (self.menu, self.vod, self.guide, self.drawer):
             if layer.is_open():
                 return layer
@@ -1168,6 +1200,13 @@ class XlabWindow(Adw.ApplicationWindow):
             # Dialogs use GTK's own arrow navigation; just make sure something in them is focused.
             if not contains(owner, focus):
                 owner.child_focus(Gtk.DirectionType.TAB_FORWARD)
+            return GLib.SOURCE_REMOVE
+        if owner is self.settings_panel:
+            # ComboRow pop-ups live in their own popover surface — leave those alone.
+            if focus is not None and not contains(owner, focus) and not isinstance(focus.get_root(), Gtk.Popover):
+                owner.restore_focus()
+            elif focus is None:
+                owner.restore_focus()
             return GLib.SOURCE_REMOVE
         if owner is None:
             if focus is not None:
@@ -1285,6 +1324,15 @@ class XlabWindow(Adw.ApplicationWindow):
                 return self._activate_focus()
             return False  # arrows etc: native dialog navigation
 
+        if self.settings_panel.is_open():
+            if action is Action.BACK:
+                self.settings_panel.back()
+                return True
+            if action in (Action.OK_SHORT, Action.OK_LONG):
+                return self._activate_focus()
+            if action.name.startswith("DPAD_"):
+                return False  # GTK's own row navigation, like in dialogs
+            return self._media_action(action, digit, digits=False) or True
         if self.menu.is_open():
             return self.menu.handle(action) or self._media_action(action, digit, digits=False) or True
         if self.vod.is_open():
@@ -1435,152 +1483,6 @@ class XlabWindow(Adw.ApplicationWindow):
 # --------------------------------------------------------------------------- #
 # Settings dialog
 # --------------------------------------------------------------------------- #
-
-HWDEC_CHOICES = (("auto-copy-safe", "Hardware (safe)"), ("auto-safe", "Hardware (direct)"),
-                 ("no", "Software"))
-BUFFER_CHOICES = ((32, "Small (32 MB)"), (64, "Normal (64 MB)"), (150, "Large (150 MB)"),
-                  (400, "Very large (400 MB)"))
-DELAY_CHOICES = tuple((ms, f"{ms:+d} ms" if ms else "0 ms") for ms in range(-1000, 1001, 100))
-REFRESH_CHOICES = ((0, "Off"), (6, "Every 6 hours"), (12, "Every 12 hours"), (24, "Every day"))
-LAYOUT_CHOICES = (("tivimate", "TiviMate"), ("classic", "Classic xlab-tv"))
-TIMESHIFT_CHOICES = ((0, "Off"), (30, "30 minutes"), (60, "1 hour"), (120, "2 hours"))
-REMINDER_CHOICES = (("ask", "Ask me"), ("switch", "Switch channel automatically"))
-LOGO_CHOICES = (("missing", "Only when the playlist has none"), ("always", "Always (replace playlist logos)"),
-                ("off", "Off"))
-SLEEP_CHOICES = ((0, "Off"), (15, "15 minutes"), (30, "30 minutes"), (45, "45 minutes"),
-                 (60, "1 hour"), (90, "1½ hours"), (120, "2 hours"))
-
-
-class SettingsDialog(Adw.PreferencesDialog):
-    """D-pad friendly settings: every option is a ComboRow (OK opens it, ▲▼ picks)."""
-
-    def __init__(self, win: XlabWindow):
-        super().__init__(title="Settings")
-        self.win = win
-        self.set_search_enabled(False)
-        page = Adw.PreferencesPage()
-        self.add(page)
-
-        general = Adw.PreferencesGroup(title="General")
-        page.add(general)
-        playlists = Adw.ButtonRow(title="Manage playlists", end_icon_name="go-next-symbolic") \
-            if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Manage playlists", activatable=True)
-        playlists.connect("activated", lambda *_: self._open_playlists())
-        general.add(playlists)
-        hidden = Adw.ButtonRow(title="Hidden channels & groups", end_icon_name="go-next-symbolic") \
-            if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Hidden channels & groups", activatable=True)
-        hidden.connect("activated", lambda *_: self._open_hidden())
-        general.add(hidden)
-        recs = Adw.ButtonRow(title="Recordings", end_icon_name="go-next-symbolic") \
-            if hasattr(Adw, "ButtonRow") else Adw.ActionRow(title="Recordings", activatable=True)
-        recs.connect("activated", lambda *_: self._open_recordings())
-        general.add(recs)
-        self._combo(general, "Remote buttons",
-                    "TiviMate: OK info · OK again channels · ◀ TV Guide · ▼ recent & actions. "
-                    "Classic: OK / ◀ channels · ▼ channel down",
-                    LAYOUT_CHOICES, win.setting("remote_layout", "tivimate"),
-                    lambda v: db.set_setting(win.conn, "remote_layout", v))
-        self._combo(general, "Refresh playlists & guide", "Re-download automatically in the background",
-                    REFRESH_CHOICES, win.setting("auto_refresh_h", 0), self._set_refresh)
-        left = int((win.sleep_until - time.time()) // 60) + 1 if win.sleep_until else 0
-        self.sleep_row = self._combo(
-            general, "Sleep timer",
-            f"Stops in about {left} min" if left > 0 else "Stop playback after a while",
-            SLEEP_CHOICES, win.sleep_minutes if left > 0 else 0, self._set_sleep)
-
-        rec = Adw.PreferencesGroup(title="Timeshift, reminders & recording",
-                                   description="Hold OK on a show in the TV Guide to set a reminder or record")
-        page.add(rec)
-        self._combo(rec, "Timeshift", "Press Play/Pause on live TV to pause and rewind (next channel)",
-                    TIMESHIFT_CHOICES, win.setting("timeshift_min", 0), lambda v: self._set("timeshift_min", v))
-        self._combo(rec, "When a reminder is due", None, REMINDER_CHOICES,
-                    win.setting("reminder_action", "ask"), lambda v: db.set_setting(win.conn, "reminder_action", v))
-        self.rec_dir = Adw.EntryRow(title="Recording folder (local, USB or mounted network share)",
-                                    show_apply_button=True)
-        self.rec_dir.set_text(win.setting("record_dir", "") or default_record_dir())
-        self.rec_dir.connect("apply", lambda r: self._set_rec_dir(r.get_text().strip()))
-        rec.add(self.rec_dir)
-
-        guide = Adw.PreferencesGroup(title="Guide & logos",
-                                     description="Applied the next time playlists refresh")
-        page.add(guide)
-        self._combo(guide, "Channel logos from the guide", "Use logos listed in the EPG",
-                    LOGO_CHOICES, win.setting("epg_logos", "missing"),
-                    lambda v: db.set_setting(win.conn, "epg_logos", v))
-        self.logo_dir = Adw.EntryRow(title="Logo folder (e.g. ~/Pictures/logos)", show_apply_button=True)
-        self.logo_dir.set_text(win.setting("logo_dir", ""))
-        self.logo_dir.connect("apply", lambda r: self._set_logo_dir(r.get_text().strip()))
-        guide.add(self.logo_dir)
-
-        play = Adw.PreferencesGroup(title="Playback",
-                                    description="Try Software decoding if video is black or stutters")
-        page.add(play)
-        self._combo(play, "Video decoder", None, HWDEC_CHOICES,
-                    win.setting("hwdec", "auto-copy-safe"), lambda v: self._set("hwdec", v))
-        self._combo(play, "Buffer size", "Bigger helps unstable streams, applies on next channel",
-                    BUFFER_CHOICES, win.setting("buffer_mb", 64), lambda v: self._set("buffer_mb", v))
-        self._combo(play, "Audio delay", "Shift audio if lips and sound are out of sync",
-                    DELAY_CHOICES, win.setting("audio_delay_ms", 0), lambda v: self._set("audio_delay_ms", v))
-
-    def _combo(self, group, title, subtitle, choices, current, on_change):
-        row = Adw.ComboRow(title=title, model=Gtk.StringList.new([c[1] for c in choices]))
-        if subtitle:
-            row.set_subtitle(subtitle)
-        values = [c[0] for c in choices]
-        row.set_selected(values.index(current) if current in values else 0)
-        row.connect("notify::selected", lambda r, _p: on_change(values[r.get_selected()]))
-        group.add(row)
-        return row
-
-    def _set(self, key, value):
-        db.set_setting(self.win.conn, key, value)
-        self.win.apply_player_settings()
-
-    def _set_refresh(self, hours):
-        db.set_setting(self.win.conn, "auto_refresh_h", hours)
-        if hours:
-            self.win._auto_refresh()
-
-    def _set_sleep(self, minutes):
-        self.win.set_sleep_timer(minutes)
-        self.sleep_row.set_subtitle(f"Stops in {minutes} min" if minutes else "Stop playback after a while")
-
-    def _set_rec_dir(self, folder: str):
-        path = os.path.expanduser(folder or default_record_dir())
-        try:
-            os.makedirs(path, exist_ok=True)
-            ok = os.access(path, os.W_OK)
-        except OSError:
-            ok = False
-        if not ok:
-            self.add_toast(Adw.Toast(title="Can't write to that folder", timeout=3))
-            return
-        db.set_setting(self.win.conn, "record_dir", folder)
-        self.add_toast(Adw.Toast(title="Recording folder saved", timeout=2))
-
-    def _set_logo_dir(self, folder: str):
-        if folder and not os.path.isdir(os.path.expanduser(folder)):
-            self.add_toast(Adw.Toast(title="Folder not found", timeout=2))
-            return
-        db.set_setting(self.win.conn, "logo_dir", folder)
-        if folder:
-            with db.transaction(self.win.conn):
-                n = db.apply_logo_folder(self.win.conn, folder)
-            self.add_toast(Adw.Toast(title=f"{n} channel logos from folder", timeout=3))
-            self.win._after_edit()
-
-    def _open_recordings(self):
-        self.close()
-        GLib.idle_add(lambda: self.win.open_recordings() and False)
-
-    def _open_hidden(self):
-        self.close()
-        GLib.idle_add(lambda: self.win.open_hidden_items() and False)
-
-    def _open_playlists(self):
-        self.close()
-        GLib.idle_add(lambda: self.win.open_playlist_manager() and False)
-
 
 class RecordingsDialog(Adw.PreferencesDialog):
     """Recording now, scheduled, finished; plus upcoming reminders. OK on a row acts on it."""

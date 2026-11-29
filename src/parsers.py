@@ -18,7 +18,8 @@ from typing import IO, Any
 
 from . import db
 
-USER_AGENT = "Lavf/60.16.100"
+DEFAULT_USER_AGENT = "Lavf/60.16.100"
+USER_AGENT = DEFAULT_USER_AGENT   # Settings > General > User agent replaces this
 HTTP_TIMEOUT = 30
 
 # Many IPTV panels (XUI / Xtream UI and friends) block ffmpeg's "Lavf" agent for

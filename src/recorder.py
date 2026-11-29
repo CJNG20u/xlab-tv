@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from . import db
-from .parsers import USER_AGENT
+from . import parsers
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ def file_name(channel_name: str, title: str, start_ts: int) -> str:
 
 def ffmpeg_cmd(url: str, path: str, duration_s: int | None = None) -> list[str]:
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-           "-user_agent", USER_AGENT]
+           "-user_agent", parsers.USER_AGENT]
     if url.startswith("http"):
         cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
     cmd += ["-i", url, "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
