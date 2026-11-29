@@ -27,6 +27,8 @@ HTTP_TIMEOUT = 30
 # such as 884. When that happens we retry with agents of popular players and keep
 # whichever one the host accepted for later requests.
 FALLBACK_USER_AGENTS = (
+    "TiviMate/5.1.6 (Android 12)",
+    "IPTVSmartersPlayer",
     "VLC/3.0.20 LibVLC/3.0.20",
     "okhttp/4.12.0",
 )
