@@ -689,6 +689,60 @@ def _split_extinf(line: str) -> tuple[str, str]:
     return body, ""
 
 
+# -- per-stream HTTP headers ------------------------------------------------ #
+# Playlists say which User-Agent / Referer a stream needs in several ways:
+#   #EXTVLCOPT:http-user-agent=…   #EXTVLCOPT:http-referrer=…
+#   #EXTHTTP:{"User-Agent": "…", "Referer": "…"}
+#   #KODIPROP:inputstream.adaptive.stream_headers=User-Agent=…&Referer=…
+#   http://host/stream.m3u8|User-Agent=…&Referer=…      (Kodi style)
+# They are kept on the stream URL in the Kodi form and split off again when played.
+
+_VLCOPT_HEADERS = {"http-user-agent": "User-Agent", "http-referrer": "Referer", "http-referer": "Referer",
+                   "http-origin": "Origin", "http-cookie": "Cookie"}
+
+
+def split_stream_headers(url: str) -> tuple[str, dict[str, str]]:
+    """``"http://x/a.ts|User-Agent=Foo&Referer=http%3A//y"`` → (``"http://x/a.ts"``, headers)."""
+    if not url or "|" not in url:
+        return url, {}
+    base, _, extra = url.partition("|")
+    headers: dict[str, str] = {}
+    for part in extra.split("&"):
+        key, sep, value = part.partition("=")
+        if sep and key.strip():
+            headers[key.strip()] = urllib.parse.unquote(value.strip())
+    return base, headers
+
+
+def join_stream_headers(url: str, headers: dict[str, str]) -> str:
+    if not headers:
+        return url
+    base, existing = split_stream_headers(url)
+    merged = {**headers, **existing}          # headers written on the URL itself win
+    return base + "|" + "&".join(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in merged.items())
+
+
+def _header_line(line: str) -> dict[str, str]:
+    """Headers from one #EXTVLCOPT / #EXTHTTP / #KODIPROP line (``{}`` if none)."""
+    upper = line.upper()
+    if upper.startswith("#EXTVLCOPT:"):
+        key, _, value = line[11:].partition("=")
+        name = _VLCOPT_HEADERS.get(key.strip().lower())
+        return {name: value.strip().strip('"')} if name and value.strip() else {}
+    if upper.startswith("#EXTHTTP:"):
+        try:
+            data = json.loads(line[9:].strip())
+        except json.JSONDecodeError:
+            return {}
+        return {str(k): str(v) for k, v in data.items() if v} if isinstance(data, dict) else {}
+    if upper.startswith("#KODIPROP:"):
+        key, _, value = line[10:].partition("=")
+        if key.strip().lower() in ("inputstream.adaptive.stream_headers", "inputstream.adaptive.common_headers",
+                                   "inputstream.adaptive.manifest_headers"):
+            return split_stream_headers("x|" + value.strip())[1]
+    return {}
+
+
 def parse_m3u(text: str) -> M3UPlaylist:
     """Parse ``#EXTM3U`` playlist text."""
     if text.startswith("﻿"):
@@ -697,6 +751,7 @@ def parse_m3u(text: str) -> M3UPlaylist:
     header: dict[str, str] = {}
     pending: M3UEntry | None = None
     pending_group: str | None = None  # from #EXTGRP
+    pending_headers: dict[str, str] = {}  # from #EXTVLCOPT / #EXTHTTP / #KODIPROP, for the next URL
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -723,10 +778,11 @@ def parse_m3u(text: str) -> M3UPlaylist:
         elif upper.startswith("#EXTGRP:"):
             pending_group = line[8:].strip() or None
         elif line.startswith("#"):
-            continue  # #EXTVLCOPT, #KODIPROP, comments ...
+            pending_headers.update(_header_line(line))   # other comments are ignored
         else:
             entry = pending or M3UEntry(name=line, url="")
-            entry.url = line
+            entry.url = join_stream_headers(line, pending_headers)
+            pending_headers = {}
             if not entry.group_title and pending_group:
                 entry.group_title = pending_group
             if not entry.name:

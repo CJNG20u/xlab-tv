@@ -58,6 +58,25 @@ _glGetIntegerv = ctypes.CFUNCTYPE(None, ctypes.c_uint, ctypes.POINTER(ctypes.c_i
     _get_proc(b"glGetIntegerv"))
 
 
+def _stream_options(url: str) -> tuple[str, dict]:
+    """Per-stream headers from the playlist (``url|User-Agent=…``) → mpv per-file options."""
+    from . import parsers
+    url, headers = parsers.split_stream_headers(url)
+    opts: dict = {}
+    extra = []
+    for name, value in headers.items():
+        low = name.lower()
+        if low == "user-agent":
+            opts["user_agent"] = value
+        elif low in ("referer", "referrer"):
+            opts["referrer"] = value
+        else:
+            extra.append(f"{name}: {value}".replace(",", r"\,"))
+    if extra:
+        opts["http_header_fields"] = ",".join(extra)
+    return url, opts
+
+
 class Player(Gtk.GLArea):
     """Video widget. Signals: ``playback-started``, ``playback-error(str)``, ``eof``."""
 
@@ -204,10 +223,10 @@ class Player(Gtk.GLArea):
             pass
         self.current_url = url
         self.mpv.pause = False
+        url, opts = _stream_options(url)
         if start:
-            self.mpv.loadfile(url, start=f"{start:.1f}")
-        else:
-            self.mpv.play(url)
+            opts["start"] = f"{start:.1f}"
+        self.mpv.loadfile(url, "replace", **opts)
 
     # -- position (VOD / catch-up) ------------------------------------------- #
 

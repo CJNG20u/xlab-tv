@@ -314,14 +314,18 @@ class XlabWindow(Adw.ApplicationWindow):
 
     def external_player_cmd(self, url: str) -> list[str] | None:
         choice = self.setting("external_player", "off")
-        ua = parsers.USER_AGENT
+        url, headers = parsers.split_stream_headers(url)
+        ua = next((v for k, v in headers.items() if k.lower() == "user-agent"), parsers.USER_AGENT)
+        ref = next((v for k, v in headers.items() if k.lower() in ("referer", "referrer")), None)
         exe = {"vlc": "vlc", "mpv": "mpv", "celluloid": "celluloid"}.get(choice)
         if exe is None or not shutil.which(exe):
             return None
         if exe == "vlc":
-            return ["vlc", "--fullscreen", "--play-and-exit", f"--http-user-agent={ua}", url]
+            return ["vlc", "--fullscreen", "--play-and-exit", f"--http-user-agent={ua}",
+                    *([f"--http-referrer={ref}"] if ref else []), url]
         if exe == "mpv":
-            return ["mpv", "--fs", f"--user-agent={ua}", "--force-window=immediate", url]
+            return ["mpv", "--fs", f"--user-agent={ua}", *([f"--referrer={ref}"] if ref else []),
+                    "--force-window=immediate", url]
         return ["celluloid", url]
 
     def external_player_name(self) -> str | None:

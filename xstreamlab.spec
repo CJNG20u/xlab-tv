@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xstreamlab
-Version:        0.3.6
+Version:        0.3.7
 Release:        1%{?dist}
 Summary:        xStreamLab
 License:        Proprietary
@@ -88,6 +88,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Sun Nov 29 2026 xlab <packager@xlabserver.com> - 0.3.7-1
+- Play streams that need playlist headers (#EXTVLCOPT, #EXTHTTP, #KODIPROP, url|User-Agent=)
+
 * Sun Nov 29 2026 xlab <packager@xlabserver.com> - 0.3.6-1
 - More fallback user agents for IPTV panels that block the default one
 - Remote button layout renamed to Modern

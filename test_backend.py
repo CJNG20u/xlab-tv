@@ -1069,3 +1069,39 @@ class StalkerVodTest(StalkerTest):
         self.assertEqual(misc["catchup_days"], 7)                               # 168 h
         ref = parsers.catchup_url_for(pl, misc, 1700000000, 1700003600)
         self.assertEqual(parsers.resolve_url(self.conn, ref), "http://cdn.example/archive/777.mpg")
+
+
+class StreamHeadersTest(unittest.TestCase):
+    def test_playlist_header_formats(self):
+        text = (
+            '#EXTM3U\n'
+            '#EXTINF:-1 tvg-id="a",VLC style\n'
+            '#EXTVLCOPT:http-user-agent=Mozilla/5.0 (X11)\n'
+            '#EXTVLCOPT:http-referrer=https://site.example/\n'
+            'https://cdn.example/a.m3u8\n'
+            '#EXTINF:-1,Kodi pipe\n'
+            'https://cdn.example/b.m3u8|User-Agent=Foo%20Bar&Referer=https%3A%2F%2Fr.example%2F\n'
+            '#EXTHTTP:{"User-Agent":"Json/1.0","Origin":"https://o.example"}\n'
+            '#EXTINF:-1,EXTHTTP before EXTINF\n'
+            'https://cdn.example/c.ts\n'
+            '#EXTINF:-1,KODIPROP\n'
+            '#KODIPROP:inputstream.adaptive.stream_headers=User-Agent=Kodi&Cookie=k%3Dv\n'
+            'https://cdn.example/d.mpd\n'
+            '#EXTINF:-1,Plain\n'
+            'https://cdn.example/e.ts\n')
+        got = {e.name: parsers.split_stream_headers(e.url) for e in parsers.parse_m3u(text).entries}
+        self.assertEqual(got["VLC style"], ("https://cdn.example/a.m3u8",
+                                            {"User-Agent": "Mozilla/5.0 (X11)", "Referer": "https://site.example/"}))
+        self.assertEqual(got["Kodi pipe"], ("https://cdn.example/b.m3u8",
+                                            {"User-Agent": "Foo Bar", "Referer": "https://r.example/"}))
+        self.assertEqual(got["EXTHTTP before EXTINF"][1], {"User-Agent": "Json/1.0", "Origin": "https://o.example"})
+        self.assertEqual(got["KODIPROP"][1], {"User-Agent": "Kodi", "Cookie": "k=v"})
+        self.assertEqual(got["Plain"], ("https://cdn.example/e.ts", {}))   # headers don't leak to the next entry
+
+    def test_ffmpeg_gets_headers(self):
+        from src import recorder
+        url = parsers.join_stream_headers("http://h/x.ts", {"User-Agent": "UA/1", "Referer": "http://r/"})
+        cmd = recorder.ffmpeg_cmd(url, "/tmp/x.ts")
+        self.assertEqual(cmd[cmd.index("-user_agent") + 1], "UA/1")
+        self.assertEqual(cmd[cmd.index("-headers") + 1], "Referer: http://r/\r\n")
+        self.assertEqual(cmd[cmd.index("-i") + 1], "http://h/x.ts")

@@ -43,8 +43,12 @@ def file_name(channel_name: str, title: str, start_ts: int) -> str:
 
 
 def ffmpeg_cmd(url: str, path: str, duration_s: int | None = None) -> list[str]:
-    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-           "-user_agent", parsers.USER_AGENT]
+    url, headers = parsers.split_stream_headers(url)      # per-stream headers from the playlist
+    ua = next((v for k, v in headers.items() if k.lower() == "user-agent"), parsers.USER_AGENT)
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-user_agent", ua]
+    other = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+    if other:
+        cmd += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in other.items())]
     if url.startswith("http"):
         cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
     cmd += ["-i", url, "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
