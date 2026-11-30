@@ -2,7 +2,7 @@
 %global pympv_ver 1.0.8
 
 Name:           xstreamlab
-Version:        0.3.7
+Version:        0.3.8
 Release:        1%{?dist}
 Summary:        xStreamLab
 License:        Proprietary
@@ -88,6 +88,9 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 
 %changelog
+* Mon Nov 30 2026 xlab <packager@xlabserver.com> - 0.3.8-1
+- Launcher: same categories as xCinemaLab so it is listed under Multimedia
+
 * Sun Nov 29 2026 xlab <packager@xlabserver.com> - 0.3.7-1
 - Play streams that need playlist headers (#EXTVLCOPT, #EXTHTTP, #KODIPROP, url|User-Agent=)
 
